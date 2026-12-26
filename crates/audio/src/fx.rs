@@ -165,6 +165,31 @@ pub(crate) struct FxChain {
     /// Per slot, what it has made of the nothing it was handed.
     rest: Vec<Rest>,
     sample_rate: f32,
+    /// The mixer track's own equalizer: per side, its three bands.
+    track_eq: [[Biquad; 3]; 2],
+}
+
+impl FxChain {
+    /// Runs the track's own equalizer over a block; flat, it leaves the block as it is, to the bit.
+    pub fn equalize(&mut self, gains: [f32; 3], l: &mut [f32], r: &mut [f32], sr: f32) {
+        if gains.iter().all(|db| *db == 0.0) {
+            self.track_eq = Default::default();
+            return;
+        }
+        let most = loopcraft_project::TRACK_EQ_DB;
+        for (bands, block) in self.track_eq.iter_mut().zip([l, r]) {
+            for (n, (band, db)) in bands.iter_mut().zip(gains).enumerate() {
+                let hz = loopcraft_project::TRACK_EQ_HZ.get(n).copied().unwrap_or(1000.0);
+                band.set(BiquadKind::eq_band(n, 3), hz, 0.7, db.clamp(-most, most), sr);
+            }
+            for x in block.iter_mut() {
+                *x = bands.iter_mut().fold(*x, |x, band| band.process(x));
+            }
+            for band in bands.iter_mut() {
+                band.settle(FAINT);
+            }
+        }
+    }
 }
 
 /// The memory of an effect under which it is taken for nothing once nothing comes in
@@ -356,7 +381,7 @@ impl FxChain {
             })
             .collect();
         let rest = slots.iter().map(|(_, state)| Rest::of(state, true)).collect();
-        FxChain { slots, quiet: vec![0; effects.len()], rest, sample_rate: sr }
+        FxChain { slots, quiet: vec![0; effects.len()], rest, sample_rate: sr, track_eq: Default::default() }
     }
 
     /// Whether nothing is left in any effect's memory.

@@ -629,6 +629,9 @@ fn adopt(dst: &mut Insert, src: Insert) {
     dst.invert = src.invert;
     dst.swap = src.swap;
     dst.width = within(src.width, 0.0, 2.0, 1.0);
+    let most = loopcraft_project::TRACK_EQ_DB;
+    dst.eq = src.eq.map(|band| within(band, -most, most, 0.0));
+    dst.delay_ms = within(src.delay_ms, 0.0, loopcraft_project::MAX_TRACK_DELAY_MS, 0.0);
     dst.effects = src
         .effects
         .into_iter()

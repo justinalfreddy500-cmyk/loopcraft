@@ -181,6 +181,10 @@ pub const PROCESSES: &[(&str, &str, &str)] = &[
     ("effect", "Effect", "Runs the effect chosen over the selection and puts what comes out in its place"),
     ("resample", "Resample", "Converts the whole sample to the rate chosen"),
     ("mono", "To mono", "Mixes the sample's channels into one"),
+    ("reversePolarity", "Reverse polarity", "Turns the selection upside down"),
+    ("swapChannels", "Swap channels", "Puts left on the right and right on the left"),
+    ("leftToMono", "Left to mono", "Keeps only the left channel, as a mono sample"),
+    ("rightToMono", "Right to mono", "Keeps only the right channel, as a mono sample"),
 ];
 
 /// The furthest gain and normalise go, in decibels.
@@ -589,6 +593,10 @@ fn parse(op: &str, p: &Value, (from, to): (usize, usize), rate: u32) -> Result<E
         "pitch" => Edit::Pitch(finite("semitones")?.clamp(-24.0, 24.0) as f32, quality),
         "resample" => Edit::Resample(finite("rate")?.clamp(f64::from(RATES.0), f64::from(RATES.1)) as u32),
         "mono" => Edit::Mono,
+        "reversePolarity" => Edit::ReversePolarity,
+        "swapChannels" => Edit::SwapChannels,
+        "leftToMono" => Edit::OneChannel(0),
+        "rightToMono" => Edit::OneChannel(1),
         other => {
             let known: Vec<&str> = EDITS.iter().chain(PROCESSES).map(|op| op.0).chain(["draw"]).collect();
             return Err(Error::BadParam(format!("op '{other}' is none of {}", known.join(", "))));
@@ -646,6 +654,9 @@ fn step_of(s: &mut Session, p: &Value, (i, pad): (usize, usize), buf: &Arc<Audio
         _ => {
             let what = parse(op, p, (from, to), buf.sample_rate)?;
             let (from, to) = if matches!(what, Edit::InsertSilence(_)) { (at, at) } else { (from, to) };
+            if matches!(what, Edit::SwapChannels | Edit::OneChannel(_)) && buf.channels.len() < 2 {
+                return Err(Error::BadParam(format!("{}: this sample is mono, it has only one channel", caption(op))));
+            }
             if from == to && !what.at_a_point() {
                 return Err(Error::BadParam("there is no audio in that range".into()));
             }

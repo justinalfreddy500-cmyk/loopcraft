@@ -103,6 +103,12 @@ fn a_count_in_of_two_bars_in_three_four_clicks_six_times_then_the_song_starts_wh
         }
         assert!(r.leading() == LeadIn::None && (288.0..292.0).contains(&r.pos_ticks()), "the song moves from where it stood: {}", r.pos_ticks());
     }
+    // A count in beats (the "tic, tic, tic") is three beats of the signature, whatever the bars say.
+    let mut r = song(&[(0, 4, 4)]);
+    (r.lead_in, r.count_beats) = (LeadIn::Count, 3);
+    r.play();
+    assert_eq!(r.lead, Some(288.0));
+
     // Bars set to none count one.
     let mut r = song(&[(0, 3, 4)]);
     (r.lead_in, r.count_bars) = (LeadIn::Count, 0);

@@ -25,6 +25,8 @@ pub enum Icon {
     ChannelSelector,
     ChannelSelected,
     Mixer,
+    AudioInput,
+    Monitor,
     Browser,
     Plus,
     Left,
@@ -70,6 +72,15 @@ pub enum Icon {
     History,
     Audio,
     Automation,
+    CornerAdd,
+    CornerAudio,
+    CornerAutomation,
+    CornerPattern,
+    CornerHandles,
+    CornerSoft,
+    CornerStretch,
+    Float,
+    Maximize,
 }
 
 /// An SVG document of the set: the 24-unit square, no fill, the ink's stroke two units wide with
@@ -101,13 +112,21 @@ macro_rules! glyphs {
         }
 
         /// Each glyph's name and document, in the order of [`Icon`].
-        const DOCUMENTS: [(&str, &[u8]); 54] = [$(($name, svg!($($part),*)),)*];
+        const DOCUMENTS: [(&str, &[u8]); 65] =[$(($name, svg!($($part),*)),)*];
     };
 }
 
 // A filled part says so itself: `fill="black" stroke="none"`.
 glyphs! {
-    Play => "loopcraft-play" [r#"<path d="M6.6 4.8 L19.2 12 L6.6 19.2 Z" fill="black" stroke="none"/>"#],
+    // The playlist's corner: add, the three kinds of clip, and the audio keys.
+    CornerAdd => "loopcraft-corner-add" [r#"<path d="M12 4 V20 M4 12 H20"/>"#],
+    CornerAudio => "loopcraft-corner-audio" [r#"<path d="M2.4 12 V12.2 M7 7 V17 M11.8 3 V21 M16.6 8 V16 M21.4 11 V13"/>"#],
+    CornerAutomation => "loopcraft-corner-automation" [r#"<circle cx="6" cy="18" r="2.6"/>"#, r#"<circle cx="18" cy="6" r="2.6"/>"#, r#"<path d="M8 16 L16 8"/>"#],
+    CornerPattern => "loopcraft-corner-pattern" [r#"<path d="M4 4 V20 H20 V4 M9.4 4 V14 M14.6 4 V14"/>"#],
+    CornerHandles => "loopcraft-corner-handles" [r#"<path d="M5 5 L19 19 M19 5 L5 19"/>"#],
+    CornerSoft => "loopcraft-corner-soft" [r#"<path d="M4 19 C11 19 13 5 20 5"/>"#, r#"<path d="M3 12 H9"/>"#],
+    CornerStretch => "loopcraft-corner-stretch" [r#"<path d="M3 12 H21 M7 8 L3 12 L7 16 M17 8 L21 12 L17 16"/>"#],
+    Play =>"loopcraft-play" [r#"<path d="M6.6 4.8 L19.2 12 L6.6 19.2 Z" fill="black" stroke="none"/>"#],
     Stop => "loopcraft-stop" [r#"<rect x="6" y="6" width="12" height="12" rx="1.5" fill="black" stroke="none"/>"#],
     // The transport's dot uses the original 55% diameter inside the square glyph.
     Record => "loopcraft-record" [r#"<circle cx="12" cy="12" r="6.6" fill="black" stroke="none"/>"#],
@@ -136,6 +155,16 @@ glyphs! {
         r#"<path d="M5.4 2.4 V21.6 M12 2.4 V21.6 M18.6 2.4 V21.6"/>"#,
         r#"<path d="M2.76 15 H8.04 M9.36 8.4 H14.64 M15.96 13.2 H21.24"/>"#,
     ],
+    // An arrow into a circle: the audio input of a track.
+    AudioInput => "loopcraft-audio-input" [
+        r#"<path d="M9 5.4 A8.4 8.4 0 1 1 9 18.6"/>"#,
+        r#"<path d="M1.8 12 H14.4 M10.8 8.4 L14.4 12 L10.8 15.6"/>"#,
+    ],
+    // A speaker: hearing the input while it is recorded.
+    Monitor => "loopcraft-monitor" [
+        r#"<path d="M3 9 H7.2 L12.6 4.2 V19.8 L7.2 15 H3 Z"/>"#,
+        r#"<path d="M16.2 8.4 A5.4 5.4 0 0 1 16.2 15.6 M19.2 5.4 A9.6 9.6 0 0 1 19.2 18.6"/>"#,
+    ],
     Browser => "loopcraft-browser" [r#"<path d="M1.8 4.8 H8.4 L10.56 7.44 H22.2 V20.16 H1.8 Z"/>"#],
     Plus => "loopcraft-plus" [r#"<path d="M4.8 12 H19.2 M12 4.8 V19.2"/>"#],
     Left => "loopcraft-left" [r#"<path d="M15 6 L9 12 L15 18"/>"#],
@@ -153,7 +182,10 @@ glyphs! {
         r#"<path d="M5.4 15 A6.6 7.2 0 0 1 18.6 15"/>"#,
         r#"<path d="M23.04 12 L18.6 15.6 L14.4 11.76"/>"#,
     ],
-    Panic => "loopcraft-panic" [r#"<circle cx="12" cy="12" r="9"/>"#, r#"<path d="M6 6 L18 18"/>"#],
+    // A window title's two small keys: the editor back into the desk, and full screen.
+    Float => "loopcraft-float" [r#"<rect x="3" y="4" width="18" height="16" rx="1.5"/>"#, r#"<path d="M3 15 H21"/>"#],
+    Maximize => "loopcraft-maximize" [r#"<rect x="4" y="5" width="16" height="14" rx="1.5"/>"#, r#"<path d="M4 9 H20"/>"#],
+    Panic => "loopcraft-panic"[r#"<circle cx="12" cy="12" r="9"/>"#, r#"<path d="M6 6 L18 18"/>"#],
     // A pencil, point down.
     Draw => "loopcraft-draw" [
         r#"<path d="M16.8 2.4 L21.6 7.2 L9 19.8 L2.4 21.6 L4.2 15 Z"/>"#,

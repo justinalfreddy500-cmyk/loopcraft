@@ -92,9 +92,9 @@ fn tool_bar(app: &mut LoopcraftApp, ui: &mut Ui) {
     let project = app.session.project.clone();
     // The dock header already provides vertical space around its tools.
     Bar::new("Playlist tools", BarKind::Tool).pad_edges(PadEdges::Inline).show(ui, |ui, _| {
-        if Button::new("Mic").icon(Icon::Mic.id()).automation_key("playlist.microphone")
-            .tooltip("Choose the microphone, input channel and recording format").show(ui).clicked() {
-            app.invoke("options.audio");
+        // The playlist's own snap, or Main: the toolbar's. It leads, ahead of the tools.
+        if let Some(snap) = widgets::snap_picker(ui, "playlist.snap", app.session.view.snap, app.session.view.arrange.snap) {
+            app.exec("playlist.snap", json!({"snap": snap}));
         }
         // The tool in hand is view state, so `inspect` shows it.
         let entries: Vec<Entry<Tool>> = TOOLS
@@ -161,11 +161,6 @@ fn tool_bar(app: &mut LoopcraftApp, ui: &mut Ui) {
             app.exec("playlist.stretchMode", json!({}));
         }
         arrangements(app, ui, &project);
-
-        // The playlist's own snap, or Main: the toolbar's.
-        if let Some(snap) = widgets::snap_picker(ui, "playlist.snap", app.session.view.snap, app.session.view.arrange.snap) {
-            app.exec("playlist.snap", json!({"snap": snap}));
-        }
     });
 }
 

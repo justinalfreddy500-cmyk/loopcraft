@@ -47,6 +47,7 @@ use crate::{DragPayload, LoopcraftApp, Panel, markerlane, overview, rack, tempol
 pub(crate) use loopcraft_engine::views::Tool;
 
 mod clips;
+mod corner;
 mod pointers;
 mod strip;
 mod tracks;
@@ -140,11 +141,11 @@ const TIME_MENU: [(&str, &str); 13] = [
 #[derive(Clone, Copy, Debug, PartialEq, Eq, CommandSet)]
 #[command(prefix = "playlist", scope = "playlist")]
 enum PlaylistCommand {
-    #[command(id = "playlist.quantizeClips", label = "Quantize start times")]
+    #[command(id = "playlist.quantizeClips", label = "Quantize start times", default = "Shift+Q")]
     QuantizeSelected,
     #[command(label = "Select clip span", default = "Cmd+Enter")]
     SelectSpan,
-    #[command(label = "Duplicate selected clips", default = "Cmd+D", default = "Cmd+B")]
+    #[command(label = "Duplicate selected clips", default = "Cmd+B")]
     DuplicateSelected,
     #[command(label = "Zoom to clip or time selection", default = "Shift+5")]
     ZoomSelection,
@@ -158,17 +159,17 @@ enum PlaylistCommand {
     Place,
     #[command(id = "playlist.cursorDelete", label = "Delete clips at cursor", default = "Delete", default = "Backspace")]
     Delete,
-    #[command(id = "playlist.cursorEarlier", label = "Move clips a step earlier", default = "Alt+Left")]
+    #[command(id = "playlist.cursorEarlier", label = "Move clips a step earlier", default = "Shift+Left", default = "Alt+Left")]
     Earlier,
-    #[command(id = "playlist.cursorLater", label = "Move clips a step later", default = "Alt+Right")]
+    #[command(id = "playlist.cursorLater", label = "Move clips a step later", default = "Shift+Right", default = "Alt+Right")]
     Later,
     #[command(label = "Move clips a bar earlier", default = "Cmd+Alt+Left")]
     BarEarlier,
     #[command(label = "Move clips a bar later", default = "Cmd+Alt+Right")]
     BarLater,
-    #[command(id = "playlist.cursorUp", label = "Move clips a track up", default = "Alt+Up")]
+    #[command(id = "playlist.cursorUp", label = "Move clips a track up", default = "Shift+Up", default = "Alt+Up")]
     Up,
-    #[command(id = "playlist.cursorDown", label = "Move clips a track down", default = "Alt+Down")]
+    #[command(id = "playlist.cursorDown", label = "Move clips a track down", default = "Shift+Down", default = "Alt+Down")]
     Down,
     #[command(id = "playlist.cursorEndLater", label = "Lengthen clips at the end", default = "+", default = "=")]
     EndLater,
@@ -191,10 +192,61 @@ enum PlaylistCommand {
     ToolSlice,
     #[command(label = "Select tool", default = "E", default = "Shift+E")]
     ToolSelect,
+    #[command(label = "Zoom in", default = "PageUp")]
+    ZoomIn,
+    #[command(label = "Zoom out", default = "PageDown")]
+    ZoomOut,
+    #[command(label = "Show fade and gain controls", default = "Shift+F")]
+    ShowHandles,
+    #[command(label = "Stretch audio when resizing", default = "Shift+M")]
+    Stretch,
+    #[command(label = "Deselect clips", default = "Cmd+D")]
+    Deselect,
+    #[command(label = "Invert clip selection", default = "Shift+I")]
+    InvertSelected,
+    #[command(label = "Mute selected clips", default = "Alt+M")]
+    MuteSelected,
+    #[command(label = "Unmute selected clips", default = "Alt+Shift+M")]
+    UnmuteSelected,
+    #[command(label = "Group selected clips", default = "Shift+G")]
+    GroupSelected,
+    #[command(label = "Ungroup selected clips", default = "Alt+G")]
+    UngroupSelected,
+    #[command(label = "Merge automation clips", default = "Cmd+Alt+G")]
+    MergeAutomation,
+    #[command(label = "Insert space at the time selection", default = "Cmd+Insert")]
+    InsertTime,
+    #[command(label = "Delete space at the time selection", default = "Cmd+Delete")]
+    DeleteTime,
+    #[command(label = "Zoom to show all", default = "Shift+4")]
+    ZoomFit,
+    #[command(label = "Zoom level 1", default = "Shift+1")]
+    ZoomNear,
+    #[command(label = "Zoom level 2", default = "Shift+2")]
+    ZoomMiddle,
+    #[command(label = "Zoom level 3", default = "Shift+3")]
+    ZoomFar,
 }
 
 impl PlaylistCommand {
-    const ALL: [PlaylistCommand; 25] = [
+    const ALL: [PlaylistCommand; 42] = [
+        PlaylistCommand::Deselect,
+        PlaylistCommand::InvertSelected,
+        PlaylistCommand::MuteSelected,
+        PlaylistCommand::UnmuteSelected,
+        PlaylistCommand::GroupSelected,
+        PlaylistCommand::UngroupSelected,
+        PlaylistCommand::MergeAutomation,
+        PlaylistCommand::InsertTime,
+        PlaylistCommand::DeleteTime,
+        PlaylistCommand::ZoomFit,
+        PlaylistCommand::ZoomNear,
+        PlaylistCommand::ZoomMiddle,
+        PlaylistCommand::ZoomFar,
+        PlaylistCommand::ZoomIn,
+        PlaylistCommand::ZoomOut,
+        PlaylistCommand::ShowHandles,
+        PlaylistCommand::Stretch,
         PlaylistCommand::ToolDraw,
         PlaylistCommand::ToolPaint,
         PlaylistCommand::ToolDelete,
@@ -250,7 +302,24 @@ impl PlaylistCommand {
             | PlaylistCommand::ToolDelete
             | PlaylistCommand::ToolMute
             | PlaylistCommand::ToolSlice
-            | PlaylistCommand::ToolSelect => {
+            | PlaylistCommand::ToolSelect
+            | PlaylistCommand::ZoomIn
+            | PlaylistCommand::ZoomOut
+            | PlaylistCommand::ShowHandles
+            | PlaylistCommand::Stretch
+            | PlaylistCommand::Deselect
+            | PlaylistCommand::InvertSelected
+            | PlaylistCommand::MuteSelected
+            | PlaylistCommand::UnmuteSelected
+            | PlaylistCommand::GroupSelected
+            | PlaylistCommand::UngroupSelected
+            | PlaylistCommand::MergeAutomation
+            | PlaylistCommand::InsertTime
+            | PlaylistCommand::DeleteTime
+            | PlaylistCommand::ZoomFit
+            | PlaylistCommand::ZoomNear
+            | PlaylistCommand::ZoomMiddle
+            | PlaylistCommand::ZoomFar => {
                 return None;
             }
         })
@@ -292,6 +361,8 @@ enum Fired {
 pub(crate) struct TrackMenu {
     /// The track's index.
     pub track: usize,
+    /// Only the audio input list, as opened by the header's input button.
+    pub input: bool,
     /// Where the menu hangs.
     pub at: Rect,
     /// It opened from the colour strip.
@@ -360,7 +431,11 @@ pub(crate) struct View {
     /// The track stack and visible clip lanes for the next frame's input.
     quantize_grid: Option<(egui::Id, egui::LayerId, Rect)>,
     zoom_wheel_frame: Option<u64>,
+    /// A zoom asked for by key, applied once the grid's width is known.
+    zoom_step: Option<f64>,
     quantize_key: Option<(egui::Id, Chord)>,
+    /// The zoom keys claimed over the lanes, and the factor each asks for.
+    zoom_keys: Vec<(egui::Id, Chord, f64)>,
     span: (u32, u32),
     /// The time axis, bound to the timeline and its overview.
     pub view: TimeView,
@@ -414,7 +489,9 @@ impl Default for View {
             focus_selection: false,
             quantize_grid: None,
             zoom_wheel_frame: None,
+            zoom_step: None,
             quantize_key: None,
+            zoom_keys: Vec::new(),
             span: (0, 0),
             cursor: (Tick::ZERO, TrackId(0)),
             track_scroll: ScrollPos::default(),
@@ -441,10 +518,29 @@ impl View {
     /// wheel, so the timeline's built-in sideways scroll never moves the zoom's anchor.
     fn zoom_wheel(&mut self, ctx: &egui::Context, mut before: TimeView, end: Tick) {
         let Some((_, layer, grid)) = self.quantize_grid else { return };
+        if grid.is_positive()
+            && let Some(factor) = self.zoom_step.take()
+        {
+            let at = before.time_at(grid.center().x, grid.left());
+            before.zoom_about_within(factor, at, grid.width(), end);
+            self.view = before;
+            ctx.request_repaint();
+            return;
+        }
         let frame = ctx.cumulative_frame_nr();
         if self.zoom_wheel_frame == Some(frame) || !grid.is_positive() || widgets::menu_or_modal_open(ctx)
             || !ctx.rect_contains_pointer(layer, grid)
         {
+            return;
+        }
+        // Dragging with the middle button slides the song sideways, as in FL Studio.
+        let slid = ctx.input(|i| if i.pointer.middle_down() { i.pointer.delta().x } else { 0.0 });
+        if slid != 0.0 {
+            let start = before.time_at(grid.left() - slid, grid.left());
+            before.start = start.max(at(0));
+            self.view = before;
+            self.zoom_wheel_frame = Some(frame);
+            ctx.request_repaint();
             return;
         }
         let zooms = |mods: &egui::Modifiers| (mods.ctrl || mods.command) && !mods.shift && !mods.alt;
@@ -477,7 +573,17 @@ impl View {
     /// the grid lapse each frame, including when another tab hides the playlist.
     pub(super) fn capture_quantize(&mut self, ctx: &egui::Context, keymap: &Keymap) {
         self.quantize_key = None;
+        self.zoom_keys.clear();
         let Some((id, layer, grid)) = self.quantize_grid.take() else { return };
+        // FL Studio's zoom keys come before the tracks' own paging, which would move the cursor.
+        if !ctx.text_edit_focused() && !widgets::menu_or_modal_open(ctx) && ctx.rect_contains_pointer(layer, grid) {
+            for (command, by) in [(PlaylistCommand::ZoomIn, 1.25), (PlaylistCommand::ZoomOut, 0.8)] {
+                if let Some(chord) = keymap.shown_chord(&command.into()) {
+                    keys::capture(ctx, id, chord);
+                    self.zoom_keys.push((id, chord, by));
+                }
+            }
+        }
         if self.selected.is_empty() || ctx.text_edit_focused() || widgets::menu_or_modal_open(ctx) {
             return;
         }
@@ -628,6 +734,53 @@ fn ticks(t: Tick) -> u32 {
     grid::app_tick(t).round().clamp(0.0, MAX_TICK as f32) as u32
 }
 
+/// The red clip of a recording under way, over the lane `row`: `x0` is where tick 0 falls, `ppt`
+/// the points a tick, and `heard` one (tick, loudest sample) a frame. One bar a point, the loudest
+/// of the frames that fall on it.
+fn live_take(painter: &egui::Painter, row: Rect, x0: f32, ppt: f32, heard: &[(f32, f32)]) {
+    let (Some(&(first, _)), Some(&(last, _))) = (heard.first(), heard.last()) else { return };
+    let x = |tick: f32| x0 + tick * ppt;
+    let clip = Rect::from_min_max(egui::pos2(x(first), row.top() + 1.0), egui::pos2(x(last).max(x(first) + 2.0), row.bottom() - 1.0));
+    painter.rect_filled(clip, 3.0, egui::Color32::from_rgb(120, 32, 36));
+    let (middle, half) = (clip.center().y, (clip.height() * 0.5 - 2.0).max(1.0));
+    let wave = egui::Stroke::new(1.0, egui::Color32::from_rgb(255, 205, 200));
+    let clip_x = painter.clip_rect().x_range();
+    let mut column: Option<(f32, f32)> = None;
+    let draw = |(at, level): (f32, f32)| {
+        // (A square root lets a quiet voice show.)
+        let reach = (level.clamp(0.0, 1.0).sqrt() * half).max(0.5);
+        painter.vline(at, middle - reach..=middle + reach, wave);
+    };
+    for &(tick, level) in heard {
+        let at = x(tick).floor() + 0.5;
+        if !clip_x.contains(at) {
+            continue;
+        }
+        match column {
+            Some((column_at, peak)) if at <= column_at => column = Some((column_at, peak.max(level))),
+            Some((column_at, peak)) => {
+                // The points between two frames slope from one level to the next.
+                let mut fill = column_at;
+                while fill < at {
+                    draw((fill, peak + (level - peak) * (fill - column_at) / (at - column_at)));
+                    fill += 1.0;
+                }
+                column = Some((at, level));
+            }
+            None => column = Some((at, level)),
+        }
+    }
+    if let Some(last) = column {
+        draw(last);
+    }
+    // The writing head: a bright line at the newest sound, with a dot that swells with its level.
+    let head = x(last);
+    let level = heard.last().map_or(0.0, |&(_, level)| level.clamp(0.0, 1.0).sqrt());
+    painter.vline(head, clip.y_range(), egui::Stroke::new(1.5, egui::Color32::WHITE));
+    painter.circle_filled(egui::pos2(head, middle), 2.0 + 4.0 * level, egui::Color32::from_rgb(255, 120, 110));
+    painter.vline(x(last), clip.y_range(), egui::Stroke::new(2.0, egui::Color32::from_rgb(255, 70, 70)));
+}
+
 /// The active cell in a section. Line follows the zoom, including at meter changes.
 fn playlist_cell(snap: Snap, ppt: f32, section: &loopcraft_project::Section) -> u32 {
     snap.cell(Snap::playlist_line(ppt, section), section.beat, section.len)
@@ -749,7 +902,8 @@ pub(crate) fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
     // changes its header without touching the project or the lanes' clip membership.
     let song = (app.desk.project_generation(), revision);
     let armed = app.session.view.arrange.armed;
-    let track_rows = derived(ui.ctx(), egui::Id::unique("playlist.trackRows"), &(song, armed), || tracks::rows(&project, armed));
+    let monitored = app.session.monitor_input.then(|| crate::prefs::stored().monitor_track as usize);
+    let track_rows = derived(ui.ctx(), egui::Id::unique("playlist.trackRows"), &(song, armed, monitored), || tracks::rows(&project, armed, monitored));
     let clip_indices = derived(ui.ctx(), egui::Id::unique("playlist.clipIndices"), &song, || clips::by_track(&project, project.tracks.len()));
     let infos: Vec<TrackInfo<'_>> = track_rows.infos();
     let groups = track_rows.groups();
@@ -843,7 +997,7 @@ pub(crate) fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
                         // Over the time area only, as the ruler: its window lines up with the lanes under it.
                         let shown_width = (ui.available_width() - header.extent()).max(0.0);
                         TopStrip::new(header.extent()).show(ui, |ui, _| {
-                            Stack::new().show(ui, |_, _| {});
+                            Stack::new().show(ui, |ui, _| corner::focus(app, ui));
                             Stack::new().fill_width().show(ui, |ui, _| overview::show(app, ui, &project, shown_width));
                         });
                         // The overview may have moved the view: the timeline starts from where it left it.
@@ -869,7 +1023,7 @@ pub(crate) fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
                         });
                         timeline.show(ui, |ui, _| {
                             TopStrip::new(header.extent()).show(ui, |ui, _| {
-                                Stack::new().show(ui, |_, _| {});
+                                Stack::new().show(ui, |ui, _| corner::keys(app, ui));
                                 Stack::new().fill_width().gap(Gap::None).show(ui, |ui, _| {
                                     // The phrase numbers use the larger label face. Give this ruler its taller
                                     // caption line so a complete phrase label fits alongside ordinary bar numbers.
@@ -1030,10 +1184,34 @@ pub(crate) fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
     {
         fired.retain(|action| !matches!(action, Fired::Own(PlaylistCommand::QuantizeSelected)));
     }
+    for &(id, chord, by) in &app.playlist.zoom_keys {
+        if keys::take_claimed(ui.ctx(), id, chord) {
+            app.playlist.zoom_step = Some(by);
+            ui.ctx().request_repaint();
+        }
+    }
     if let Some((id, chord)) = app.playlist.quantize_key
         && keys::take_claimed(ui.ctx(), id, chord)
     {
         fired.push(Fired::Own(PlaylistCommand::QuantizeSelected));
+    }
+    // The take in progress draws itself on the armed track as it is sung, as in FL Studio.
+    if let (Some(out), Some(grid), Some(armed)) = (&stack_out, grid, app.session.view.arrange.armed)
+        && let Some(row) = out.shown.iter().find(|row| row.key.0 as usize == armed)
+    {
+        let x0 = grid.left() - ticks(app.playlist.view.start) as f32 * app.playlist.px_per_tick();
+        live_take(&ui.painter_at(grid.intersect(row.visible_rect)), row.rect, x0, app.playlist.px_per_tick(), &app.rec.live);
+    }
+    if let Some(out) = &stack_out {
+        // A picked color fills the whole header. Added light, so the name stays readable.
+        let plain = loopcraft_project::Track::default().color;
+        for row in &out.shown {
+            let Some(track) = project.tracks.get(row.key.0 as usize).filter(|t| t.color != plain) else { continue };
+            let Some((_, lane)) = row.cells.iter().find(|(column, _)| *column == LANE) else { continue };
+            let header = Rect::from_min_max(row.rect.min, egui::pos2(lane.left(), row.rect.bottom())).intersect(row.visible_rect);
+            let [r, g, b] = track.color.map(|c| (u16::from(c) * 9 / 20) as u8);
+            ui.painter().rect_filled(header, 0.0, egui::Color32::from_rgb_additive(r, g, b));
+        }
     }
     if let Some(out) = stack_out {
         let handled = pointers::apply(app, ui, &project, &rows, &out);
@@ -1097,7 +1275,7 @@ fn lane_events(
                     app.playlist.group_menu = Some(GroupMenu { group, at: Rect::from_min_size(at, Vec2::ZERO) });
                     continue;
                 }
-                app.playlist.track_menu = Some(TrackMenu { track: request.key.0 as usize, at: Rect::from_min_size(at, Vec2::ZERO), colour: false, routing: false });
+                app.playlist.track_menu = Some(TrackMenu { track: request.key.0 as usize, at: Rect::from_min_size(at, Vec2::ZERO), colour: false, routing: false, input: false });
             }
             _ => {}
         }
@@ -1248,6 +1426,32 @@ fn run(app: &mut LoopcraftApp, project: &Project, command: Fired, hovered: Optio
         Fired::Own(PlaylistCommand::ToolMute) => app.session.view.arrange.tool = Tool::Mute,
         Fired::Own(PlaylistCommand::ToolSlice) => app.session.view.arrange.tool = Tool::Slice,
         Fired::Own(PlaylistCommand::ToolSelect) => app.session.view.arrange.tool = Tool::Select,
+        Fired::Own(PlaylistCommand::Deselect) => app.playlist.selected.clear(),
+        Fired::Own(PlaylistCommand::InvertSelected) => {
+            app.playlist.selected = (0..project.clips.len()).filter(|clip| clip_in_sight(&project, *clip) && !group.contains(clip)).collect();
+        }
+        Fired::Own(PlaylistCommand::MuteSelected) if !group.is_empty() => drop(app.clip_command("playlist.muteClips", json!({"clips": group, "muted": true}))),
+        Fired::Own(PlaylistCommand::UnmuteSelected) if !group.is_empty() => drop(app.clip_command("playlist.muteClips", json!({"clips": group, "muted": false}))),
+        Fired::Own(PlaylistCommand::GroupSelected) if !group.is_empty() => drop(app.clip_command("playlist.group", json!({"clips": group}))),
+        Fired::Own(PlaylistCommand::UngroupSelected) if !group.is_empty() => drop(app.clip_command("playlist.ungroup", json!({"clips": group}))),
+        Fired::Own(PlaylistCommand::MergeAutomation) if !group.is_empty() => {
+            drop(app.clip_command("playlist.mergeAutomation", json!({"clips": group, "inSight": true})));
+        }
+        Fired::Own(PlaylistCommand::InsertTime) => app.time_command("playlist.insertTime"),
+        Fired::Own(PlaylistCommand::DeleteTime) => app.time_command("playlist.deleteTime"),
+        Fired::Own(PlaylistCommand::ZoomFit) => drop(app.exec("playlist.zoomFit", json!({}))),
+        Fired::Own(level @ (PlaylistCommand::ZoomNear | PlaylistCommand::ZoomMiddle | PlaylistCommand::ZoomFar)) => {
+            let to = ZOOM_AT_START * match level {
+                PlaylistCommand::ZoomNear => 4.0,
+                PlaylistCommand::ZoomMiddle => 2.0,
+                _ => 1.0,
+            };
+            app.playlist.zoom_step = Some(to / app.playlist.px_per_tick() as f64);
+        }
+        Fired::Own(PlaylistCommand::ZoomIn) => app.playlist.zoom_step = Some(1.25),
+        Fired::Own(PlaylistCommand::ZoomOut) => app.playlist.zoom_step = Some(0.8),
+        Fired::Own(PlaylistCommand::ShowHandles) => drop(app.exec("playlist.hideHandles", json!({}))),
+        Fired::Own(PlaylistCommand::Stretch) => drop(app.exec("playlist.stretchMode", json!({}))),
         Fired::Own(own) => {
             let Some((id, by_bar)) = own.on_grid() else { return };
             // A grid step is the cell at the cursor, in the signature in force there; a grid of
@@ -1268,13 +1472,14 @@ fn run(app: &mut LoopcraftApp, project: &Project, command: Fired, hovered: Optio
 fn menus(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project, stack: Option<&Response>, ruler: Option<&Response>) {
     if let (Some(menu), Some(opener)) = (app.playlist.track_menu, stack) {
         let mut open = true;
-        let (caption, key) = if menu.routing { ("Mixer routing", "routingMenu") } else { ("Track", "menu") };
+        let (caption, key) = if menu.input { ("Audio input source", "inputMenu") } else if menu.routing { ("Mixer routing", "routingMenu") } else { ("Track", "menu") };
         let shown = Menu::context(caption, opener)
             .automation_key(format!("playlist.track{}.{key}", menu.track))
             .anchor(Anchor::Rect(menu.at))
             .open(Bind::bound(&mut open))
             .show(ui, |ui, _| {
-                if menu.routing { tracks::routing_menu(app, ui, project, menu.track); }
+                if menu.input { tracks::input_source_menu(app, ui, project, menu.track); }
+                else if menu.routing { tracks::routing_menu(app, ui, project, menu.track); }
                 else { tracks::menu(app, ui, project, menu.track); }
             });
         if !open || shown.output.closed.is_some() {

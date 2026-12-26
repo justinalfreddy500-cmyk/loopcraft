@@ -140,6 +140,10 @@ impl Report {
             self.float(&mut insert.volume, (0.0, 2.0), 1.0, "a mixer level out of its range was brought into it");
             self.float(&mut insert.pan, (-1.0, 1.0), 0.0, "a pan out of its range was brought into it");
             self.float(&mut insert.width, (0.0, 2.0), 1.0, "a stereo width out of its range was brought into it");
+            for band in &mut insert.eq {
+                self.float(band, (-crate::TRACK_EQ_DB, crate::TRACK_EQ_DB), 0.0, "a track equalizer out of its range was brought into it");
+            }
+            self.float(&mut insert.delay_ms, (0.0, crate::MAX_TRACK_DELAY_MS), 0.0, "a track delay out of its range was brought into it");
             self.keep(&mut insert.effects, "an effect slot that held an instrument was dropped", |slot| !slot.plugin.kind.is_generator());
             self.cap(&mut insert.effects, MAX_EFFECTS, "an effect past the most a mixer track holds was dropped");
             for slot in &mut insert.effects {

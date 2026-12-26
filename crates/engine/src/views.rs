@@ -19,7 +19,7 @@ pub const COMMANDS: &[Command] = &[
         in_use(s, p, true, |v| &mut v.tools.generators)
     }),
     cmd("view.effectsInUse", "Effects in use", "View/Effects in use", "", "open? (toggles when omitted)", |s, p| in_use(s, p, false, |v| &mut v.tools.effects)),
-    cmd("view.pluginDatabase", "Plugin database", "View/Plugin database", "", "", |s, _| library::open_at(s, Place::Plugins)),
+    cmd("view.pluginDatabase", "Plugin database", "View/Plugin database", "Shift+F8", "", |s, _| library::open_at(s, Place::Plugins)),
     cmd("view.presets", "Browse presets", "Add/Browse presets", "", "", |s, _| library::open_at(s, Place::Presets)),
     cmd("view.performanceMonitor", "Plugin performance monitor", "View/Plugin performance monitor", "", "open? (toggles when omitted)", performance),
     cmd("view.closeUnfocused", "Close all unfocused windows", "View/Close all unfocused windows", "Ctrl+F12", "", |s, _| ask(s, Arrange::CloseUnfocused)),

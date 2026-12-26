@@ -226,11 +226,13 @@ impl Desk {
         // As in the original desk, a docked browser leaves at least half the workspace to the other panels.
         let browser_limit = (!app.desk.is_floating(Panel::Browser)).then_some(room.width() * 0.5);
         let compact = app.desk.compact_widths(ui, room.width());
-        if app.desk.specs.titles != titles || app.desk.specs.browser_limit != browser_limit || app.desk.specs.compact != compact {
+        let detached: Vec<Panel> = app.plugin_detached.iter().map(|target| Panel::Plugin(*target)).collect();
+        if app.desk.specs.titles != titles || app.desk.specs.browser_limit != browser_limit || app.desk.specs.compact != compact || app.desk.specs.detached != detached {
             app.desk.specs.edit(|specs| {
                 specs.titles = titles;
                 specs.browser_limit = browser_limit;
                 specs.compact = compact;
+                specs.detached = detached;
             });
         }
 
@@ -253,8 +255,15 @@ impl Desk {
             // Dragging a title moves the window. Double-clicking returns its panel to the workspace.
             // Each panel's header is its bold title, with no tab strip, and a window of one panel is one
             // title band with its title centred, as production's were.
-            let config =
-                DockConfig::default().panel_menu_always(true).group_order_items(windows).title_bar_docks(false).title_double_docks(true).titled_headers(true);
+            // As in FL Studio, floating windows stay inside the app window (not OS windows of their own),
+            // so tool windows such as the riff machine open over them.
+            let config = DockConfig::default()
+                .native_windows(true)
+                .panel_menu_always(true)
+                .group_order_items(windows)
+                .title_bar_docks(false)
+                .title_double_docks(true)
+                .titled_headers(true);
             let mut area = DockArea::new("Workspace", Bind::bound(&mut shown), &specs, &mut bodies, config);
             if let Some(panel) = raise {
                 area = area.raise(panel);
@@ -995,13 +1004,15 @@ struct Specs {
     browser_limit: Option<f32>,
     /// Only the currently docked panels in a workspace too narrow for their usual minimums.
     compact: Vec<(Panel, f32)>,
+    /// The plugin editors that are Detached: the only windows that may be OS windows of their own.
+    detached: Vec<Panel>,
 }
 
 impl PanelSpecs<Panel> for Specs {
     fn spec(&self, panel: &Panel) -> PanelSpec {
         let title = self.titles.iter().find(|(titled, _)| titled == panel).map_or_else(String::new, |(_, title)| title.clone());
         let least = |normal| self.compact.iter().find(|(key, _)| key == panel).map_or(normal, |(_, width)| *width);
-        match panel {
+        let spec = match panel {
             Panel::Browser => browser::spec(least(browser::LEAST_WIDTH), self.browser_limit),
             Panel::Playlist => PanelSpec::new(title).body_pad(Pad::Control).limits(SizeLimits::at_least(vec2(least(LEFT_RESERVE), 0.0))),
             // The roll's keys act from every control of its panel, the header's tools included (L-213).
@@ -1011,7 +1022,8 @@ impl PanelSpecs<Panel> for Specs {
             Panel::Rack => PanelSpec::new(title).limits(SizeLimits::at_least(vec2(least(SIDE_LEAST), 0.0))),
             Panel::Mixer => PanelSpec::new(title).body_pad(Pad::Tight).limits(SizeLimits::at_least(vec2(least(SIDE_LEAST), 0.0))),
             Panel::Plugin(_) => PanelSpec::new(title).float_fits_content(),
-        }
+        };
+        spec.allow_native(self.detached.contains(panel))
     }
 
     fn permissions(&self, panel: &Panel) -> Permissions {
@@ -1057,7 +1069,7 @@ impl<'a> PanelInputs<'a> {
             ((!app.rack_stroke.in_progress()).then_some(0), rack::lights(app))
         } else {
             let strips = &session.project.mixer;
-            (session.insert, &session.together, session.view.mixer_layout as u8, strips.len()).hash(&mut state);
+            (session.insert, &session.together, session.view.mixer_layout as u8, strips.len(), session.view.arrange.armed).hash(&mut state);
             if let Some(strip) = strips.get(session.insert) {
                 for slot in &strip.effects {
                     slot.plugin.kind.hash(&mut state);
@@ -1158,25 +1170,31 @@ impl DockPanels<Panel> for Bodies<'_> {
                 ("Float", "Open a separate resizable window. Drag its edges to resize it")
             };
             let key = format!("panel.{}.floatToggle", key_id(panel));
-            if craft::ui::buttons::Button::new(caption).tight().tooltip(hint).automation_key(key).show(ui).clicked()
-                && let Some(field) = floating_field(panel)
-            {
-                *field(&mut app.session.view.floating) = !floating;
-                ui.ctx().request_repaint();
-            }
-            if floating {
-                let expanded = app.desk.expanded.is_some_and(|(active, _)| active == panel);
-                let (caption, hint) = if expanded {
-                    ("Restore", "Return to the previous floating size")
-                } else {
-                    ("Maximize", "Show this editor full screen")
-                };
-                let key = format!("panel.{}.maximizeToggle", key_id(panel));
-                if craft::ui::buttons::Button::new(caption).tight().tooltip(hint).automation_key(key).show(ui).clicked() {
-                    app.desk.expand_requested = Some(panel);
-                    ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
+            // Two small keys side by side, as a window's title has them.
+            ui.horizontal(|ui| {
+                use craft::ui::buttons::IconButton;
+                let float = IconButton::new(crate::glyphs::Icon::Float.id()).label(caption).tooltip(hint).automation_key(key).show(ui);
+                if float.clicked()
+                    && let Some(field) = floating_field(panel)
+                {
+                    *field(&mut app.session.view.floating) = !floating;
+                    ui.ctx().request_repaint();
                 }
-            }
+                if floating {
+                    let expanded = app.desk.expanded.is_some_and(|(active, _)| active == panel);
+                    let (caption, hint) = if expanded {
+                        ("Restore", "Return to the previous floating size")
+                    } else {
+                        ("Maximize", "Show this editor full screen")
+                    };
+                    let key = format!("panel.{}.maximizeToggle", key_id(panel));
+                    let grow = IconButton::new(crate::glyphs::Icon::Maximize.id()).label(caption).tooltip(hint).automation_key(key).show(ui);
+                    if grow.clicked() {
+                        app.desk.expand_requested = Some(panel);
+                        ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
+                    }
+                }
+            });
         }
         match panels.get(active) {
             Some(Panel::Browser) => shown_apart(ui, &mut |ui| self.browser_back = browser::header(app, ui)),

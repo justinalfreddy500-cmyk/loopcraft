@@ -23,6 +23,7 @@ pub mod bounce;
 pub mod catalog;
 mod chansettings;
 mod chanstate;
+mod colorlink;
 mod clipcursor;
 pub mod clips;
 mod commands;
@@ -568,6 +569,8 @@ impl Session {
                     r.recording_start = (recording && r.playing).then(|| r.pos_ticks());
                 }
                 (r.lead_in, r.count_bars, r.recording, r.start) = (lead_in, count_bars, recording, start);
+                // The shortest count-in is three ticks, as FL Studio counts.
+                r.count_beats = if count_bars <= 1 { 3 } else { 0 };
                 r.set_loop(loop_range);
                 r.mode = mode;
                 r.perform(performing.0, performing.1);

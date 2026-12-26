@@ -17,6 +17,8 @@ pub(super) fn carry_draw(app: &mut LoopcraftApp, out: &mut PianoRollOutput, in_k
     let Some(placed) = app.piano.placed.take() else { return };
     let ctx = out.response.ctx.clone();
     let cancel = app.gesture_escape || app.session.view.piano.tool != Tool::Draw;
+    // A stamped chord is held as one only while the button is down.
+    let chord = (placed.target().indexes.len() > 1).then(|| placed.target().indexes.clone());
     app.piano.placed = placed.follow(&ctx, app.session.revision, cancel, |placed, drag, pos, dx, held| {
         if (placed.channel, placed.pattern) != (app.session.channel, app.session.pattern) {
             return app.session.revision;
@@ -47,6 +49,10 @@ pub(super) fn carry_draw(app: &mut LoopcraftApp, out: &mut PianoRollOutput, in_k
         }
         app.session.revision
     });
+    // Let go: its notes are left unselected, so each one resizes and moves on its own.
+    if app.piano.placed.is_none() && chord.is_some_and(|made| app.piano.selected == made) {
+        app.piano.selected.clear();
+    }
 }
 
 pub(super) enum Drag {

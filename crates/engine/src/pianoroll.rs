@@ -1341,7 +1341,7 @@ impl Default for State {
             scale_lock: false,
             ghost_lock: true,
             velocity_shade: true,
-            key_height: 13.0,
+            key_height: 18.0,
             keyboard_range: None,
             range: None,
             dialog: None,

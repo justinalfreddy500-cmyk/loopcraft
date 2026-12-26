@@ -116,10 +116,105 @@ pub(crate) fn follow_windows(app: &mut LoopcraftApp) {
         });
         let pages: Vec<(PluginTarget, usize)> = moved.iter().filter_map(|(was, now)| app.plugin_pages.remove(was).map(|page| (*now, page))).collect();
         app.plugin_pages.extend(pages);
+        let spare: Vec<(PluginTarget, Vec<f32>)> = moved.iter().filter_map(|(was, now)| app.plugin_spare.remove(was).map(|kept| (*now, kept))).collect();
+        app.plugin_spare.extend(spare);
+        for target in &mut app.plugin_detached {
+            if let Some((_, now)) = moved.iter().find(|(was, _)| was == target) {
+                *target = *now;
+            }
+        }
     }
     app.plugin_windows.retain(|window| located(&project, *window).is_some());
     let open = &app.plugin_windows;
     app.plugin_pages.retain(|target, _| open.contains(target));
+    app.plugin_spare.retain(|target, _| open.contains(target));
+    app.plugin_detached.retain(|target| open.contains(target));
+}
+
+/// The window's own menu, as FL Studio's: replace, delete, save the preset, keep and flip a spare
+/// state, and Detached. `true` when the plugin changed and the body has to wait for the next pass.
+fn window_menu(app: &mut LoopcraftApp, ui: &mut Ui, target: PluginTarget, place: Place, plugin: &Plugin, tag: &str) -> bool {
+    let detached = app.plugin_detached.contains(&target);
+    let (mut flip_window, mut store, mut flip, mut save, mut delete, mut replace) = (false, false, false, false, false, None);
+    Row::new().align(RowAlign::Center).show(ui, |ui, _| {
+        let opener = Button::new("Options")
+            .trailing_icon(Icon::Down.id())
+            .popup(PopupKind::Menu)
+            .automation_key(format!("{tag}.options"))
+            .tooltip("Replace, delete, presets, spare state and Detached")
+            .show(ui);
+        let menu = format!("{tag}.options.menu");
+        let _ = Menu::new("Options").automation_key(menu.clone()).opened_by(&opener.response, Trigger::Click).show(ui, |ui, _| {
+            if matches!(place, Place::Effect(..)) {
+                let _ = Menu::submenu_row_keyed(ui, "Replace with", format!("{menu}.replace"), true, None, |ui, _| {
+                    for kind in mixer::effect_kinds().filter(|kind| *kind != plugin.kind) {
+                        let label = crate::workspace::kind_label(kind).into_owned();
+                        if MenuItem::new(label).automation_key(format!("{menu}.replace.{}", kind.id())).show(ui).ran {
+                            replace = Some(kind);
+                        }
+                    }
+                });
+            }
+            delete |= MenuItem::new("Delete").automation_key(format!("{menu}.delete")).show(ui).ran;
+            Divider::horizontal().show(ui);
+            save |= MenuItem::new("Save preset as…").automation_key(format!("{menu}.save")).show(ui).ran;
+            if plugin.hosted.is_none() {
+                store |= MenuItem::new("Store in spare state").automation_key(format!("{menu}.store")).show(ui).ran;
+                if app.plugin_spare.contains_key(&target) {
+                    flip |= MenuItem::new("Flip with spare state").automation_key(format!("{menu}.flip")).show(ui).ran;
+                }
+            }
+        });
+        let (label, hint) = if detached {
+            ("Attach", "Put this window back inside LoopCraft")
+        } else {
+            ("Detach", "Give this window a window of its own, which can go to another screen")
+        };
+        flip_window |= Button::new(label).automation_key(format!("{tag}.detach")).tooltip(hint).show(ui).clicked();
+    });
+    if flip_window {
+        if detached {
+            app.plugin_detached.retain(|open| *open != target);
+        } else {
+            app.plugin_detached.push(target);
+        }
+        ui.ctx().request_repaint();
+        return true;
+    }
+    if store {
+        app.plugin_spare.insert(target, plugin.params.clone());
+    }
+    if save {
+        app.ask("Save preset", "", "preset.save", param_command(place).1);
+    }
+    if flip && let Some(spare) = app.plugin_spare.insert(target, plugin.params.clone()) {
+        let (command, here) = param_command(place);
+        for (desc, value) in plugin.kind.params().iter().zip(spare) {
+            let mut params = here.clone();
+            params["param"] = json!(desc.id);
+            params["value"] = json!(value);
+            params["drag"] = json!("spare");
+            app.exec(command, params);
+        }
+        return true;
+    }
+    if let (Some(kind), Place::Effect(insert, slot)) = (replace, place) {
+        app.exec("mixer.replaceEffect", json!({"insert": insert, "slot": slot, "kind": kind.id()}));
+        follow_windows(app);
+        if detached {
+            app.plugin_detached.push(target);
+        }
+        app.open_plugin(target);
+        return true;
+    }
+    if delete {
+        match place {
+            Place::Channel(channel) => app.exec("channel.remove", json!({"channel": channel})),
+            Place::Effect(insert, slot) => app.exec("mixer.removeEffect", json!({"insert": insert, "slot": slot})),
+        };
+        return true;
+    }
+    false
 }
 
 /// The title of the plugin's window: `"{name} ({kind})"` for a channel's instrument and
@@ -142,6 +237,9 @@ pub(crate) fn editor_body(app: &mut LoopcraftApp, ui: &mut Ui, target: PluginTar
     // with it or closes it.
     let Some((place, plugin)) = located(&project, target) else { return };
     let tag = format!("plugin.{place:?}");
+    if window_menu(app, ui, target, place, plugin, &tag) {
+        return;
+    }
     if let Some(hosted) = plugin.hosted.as_deref() {
         return installed(app, ui, place, &tag, hosted);
     }

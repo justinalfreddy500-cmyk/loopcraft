@@ -32,6 +32,12 @@ pub struct State {
     pub step_draw: bool,
     /// Stretch mode: dragging either edge of an audio clip stretches it instead of trimming.
     pub stretch_mode: bool,
+    /// Whether the audio clips' fade and gain handles are put away (the X of the playlist's corner).
+    pub hide_handles: bool,
+    /// Whether a cut of an audio clip is softened at the cut edges so it does not click.
+    pub zero_cross: bool,
+    /// Which kind of clip the playlist's corner has in focus.
+    pub focus: Focus,
     /// The playlist track that is armed for recording: audio takes go to it.
     /// shortcut: a place, not the track itself: inserting, deleting or moving a track above it
     /// leaves the light where it was. Follow the track if arming is ever kept with the project.
@@ -43,7 +49,46 @@ pub struct State {
 impl State {
     /// What is the user's and not the project's or a window's: it stays when those go.
     pub(crate) fn kept(&self) -> State {
-        State { tool: self.tool, tempo_lane: self.tempo_lane, step_draw: self.step_draw, stretch_mode: self.stretch_mode, snap: self.snap, ..State::default() }
+        State {
+            tool: self.tool,
+            tempo_lane: self.tempo_lane,
+            step_draw: self.step_draw,
+            stretch_mode: self.stretch_mode,
+            hide_handles: self.hide_handles,
+            zero_cross: self.zero_cross,
+            focus: self.focus,
+            snap: self.snap,
+            ..State::default()
+        }
+    }
+}
+
+/// The kind of clip in focus: it picks the switches under the corner's three keys.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Focus {
+    #[default]
+    Audio,
+    Automation,
+    Pattern,
+}
+
+/// The shortest fade there is: what softens a cut edge.
+const SOFT_EDGE: Tick = 1;
+
+/// Gives the edges that `cuts` made in the audio clips `made` a very short fade, unless they have one.
+pub(crate) fn soften(project: &mut Project, made: &[usize], cuts: &[Tick]) {
+    for &i in made {
+        let Some(clip) = project.clips.get_mut(i) else { continue };
+        if !matches!(clip.source, ClipSource::Audio { .. }) {
+            continue;
+        }
+        if cuts.contains(&clip.start) {
+            clip.audio.fade_in = clip.audio.fade_in.max(SOFT_EDGE);
+        }
+        if cuts.contains(&clip.end()) {
+            clip.audio.fade_out = clip.audio.fade_out.max(SOFT_EDGE);
+        }
     }
 }
 
@@ -329,6 +374,31 @@ pub const COMMANDS: &[Command] = &[
         "open? (toggles when omitted): dragging either edge of an audio clip stretches it instead of trimming",
         |s, p| toggle(s, p, |v| &mut v.arrange.stretch_mode),
     ),
+    cmd(
+        "playlist.hideHandles",
+        "Hide fade and gain handles",
+        "",
+        "",
+        "open? (toggles when omitted): put away the fade and gain handles of audio clips",
+        |s, p| toggle(s, p, |v| &mut v.arrange.hide_handles),
+    ),
+    cmd(
+        "playlist.zeroCross",
+        "Soften audio cuts",
+        "",
+        "",
+        "open? (toggles when omitted): a cut of an audio clip gets a very short fade on both edges so it does not click",
+        |s, p| toggle(s, p, |v| &mut v.arrange.zero_cross),
+    ),
+    cmd("playlist.focus", "Focus a kind of clip", "", "", "kind (audio|automation|pattern)", |s, p| {
+        s.view.arrange.focus = match text(p, "kind") {
+            Some("audio") => Focus::Audio,
+            Some("automation") => Focus::Automation,
+            Some("pattern") => Focus::Pattern,
+            _ => return Err(Error::BadParam("'kind' is audio, automation or pattern".into())),
+        };
+        Ok(Value::Null)
+    }),
 ];
 
 pub(crate) fn clip_at(s: &Session, p: &Value) -> Result<(usize, Clip)> {
@@ -356,7 +426,11 @@ fn slice_clip(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(Error::BadParam(format!("tick {at} is not inside the clip ({}–{})", clip.start, clip.end())));
     }
     let automation = matches!(clip.source, ClipSource::Automation { .. });
+    let soft = s.view.arrange.zero_cross;
     let made = cut(s.edit(), &[i], &[at]);
+    if soft {
+        soften(s.edit(), &made, &[at]);
+    }
     let mut result = json!({"clip": made.last()});
     if automation {
         result["splitAfter"] = json!([i]);
@@ -1360,6 +1434,7 @@ fn route_to_free(s: &mut Session, p: &Value) -> Result<Value> {
         track.name = name;
         track.color = color;
     }
+    crate::colorlink::paint(project, free, color);
     s.insert = free;
     Ok(json!({"insert": free}))
 }
@@ -1376,10 +1451,12 @@ fn route_from(s: &mut Session, p: &Value) -> Result<Value> {
     if start == 0 || start.saturating_add(list.len()) > tracks {
         return Err(Error::BadParam(format!("{} channels from mixer track {start} need tracks 1 to {}", list.len(), tracks.saturating_sub(1))));
     }
-    let channels = &mut s.edit().channels;
+    let project = s.edit();
     for (k, i) in list.iter().enumerate() {
-        if let Some(ch) = channels.get_mut(*i) {
+        if let Some(ch) = project.channels.get_mut(*i) {
             ch.insert = start + k;
+            let own = ch.color;
+            crate::colorlink::join(project, start + k, own);
         }
     }
     Ok(json!({"channels": list.len(), "insert": start}))
@@ -1445,6 +1522,31 @@ mod tests {
 
     fn run(s: &mut Session, id: &str, p: Value) -> Value {
         s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"))
+    }
+
+    #[test]
+    fn a_softened_cut_fades_only_the_cut_edges_of_audio() {
+        let mut s = Session::default();
+        let channel = run(&mut s, "channel.add", json!({"kind": "sampler"}))["channel"].as_u64().unwrap() as usize;
+        let id = s.project.channels[channel].id;
+        let audio = run(&mut s, "playlist.addClip", json!({"track": 0, "start": 0, "len": 384}))["clip"].as_u64().unwrap() as usize;
+        s.edit().clips[audio].source = ClipSource::Audio { channel: id };
+        run(&mut s, "playlist.zeroCross", json!({"open": true}));
+        run(&mut s, "playlist.sliceClip", json!({"clip": audio, "tick": 96}));
+        let mut fades: Vec<_> = s.project.clips.iter().map(|c| (c.start, c.audio.fade_in, c.audio.fade_out)).collect();
+        fades.sort_unstable();
+        assert_eq!(fades, vec![(0, 0, 1), (96, 1, 0)]);
+    }
+
+    #[test]
+    fn the_commands_given_fl_keys_run_from_a_bare_press() {
+        let mut s = Session::default();
+        run(&mut s, "channel.add", json!({"kind": "sampler"}));
+        run(&mut s, "pattern.add", json!({}));
+        for id in ["pattern.insert", "pattern.moveUp", "pattern.moveDown", "pattern.showInBrowser", "pattern.remove", "channel.remove", "options.midi", "options.projectInfo", "view.pluginDatabase", "view.touchController", "options.multilink"] {
+            let out = s.execute(id, &json!({}));
+            assert!(out.is_ok(), "{id}: {out:?}");
+        }
     }
 
     #[test]

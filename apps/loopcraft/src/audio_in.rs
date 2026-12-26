@@ -93,6 +93,8 @@ pub struct CpalIn {
     /// A take runs; monitoring is on.
     taking: bool,
     monitoring: bool,
+    /// Opened ahead of a take, during its count-in.
+    warmed: bool,
     /// What the input was the last time it was open, by device name: its latency stays known.
     last: Option<(String, InputInfo)>,
     /// An in-flight background format probe so ALSA/PulseAudio never blocks the interface thread.
@@ -216,7 +218,7 @@ fn run(tx: Sender<Msg>, rx: &Receiver<Msg>, ready: &Sender<Result<(u16, u32), St
 
 impl CpalIn {
     pub fn new(device: Arc<Mutex<String>>) -> Self {
-        CpalIn { device, waker: None, open: None, taking: false, monitoring: false, last: None, probe: None, clock: Arc::default() }
+        CpalIn { device, waker: None, open: None, taking: false, monitoring: false, warmed: false, last: None, probe: None, clock: Arc::default() }
     }
 
     /// Leaves out of a take what it captured while the song stood still, and puts silence where the song
@@ -275,6 +277,15 @@ impl AudioRecorder for CpalIn {
         open.shared.taking.store(true, Ordering::Relaxed);
         self.taking = true;
         Ok(())
+    }
+
+    fn warm(&mut self, on: bool) {
+        if on && self.open.is_none() {
+            // A device that does not open says why when the take starts.
+            self.warmed = self.open(None).is_ok();
+        } else if !on && std::mem::take(&mut self.warmed) && !self.taking && !self.monitoring {
+            self.close();
+        }
     }
 
     fn stop(&mut self) -> Result<TakeFile, String> {

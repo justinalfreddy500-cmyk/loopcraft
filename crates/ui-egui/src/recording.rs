@@ -59,6 +59,9 @@ const MAX_ROUND_TRIP_SECS: f64 = 0.75;
 pub(crate) struct State {
     /// The loudest the input was since the frame before, while it is open (a take, monitoring).
     pub level: f32,
+    /// The take in progress as it is heard, one (song tick, loudest sample) a frame: the playlist
+    /// draws its waveform from it while it records.
+    pub live: Vec<(f32, f32)>,
     /// The input has clipped since the light was last put out.
     pub clipped: bool,
     /// What the host says of the input, asked when the settings change and after a take.
@@ -66,7 +69,7 @@ pub(crate) struct State {
     /// What the host was last asked to monitor, and what that was decided from: the switch, the
     /// preferences' revision, whether the settings window shows and the times the output opened
     /// (it may have come back at another rate).
-    monitoring: Option<Value>,
+    pub(crate) monitoring: Option<Value>,
     pub seen: Option<(bool, u64, bool, u64)>,
     /// The take in progress: when it began, and the loop the song was in.
     pub started: f64,
@@ -143,6 +146,18 @@ impl LoopcraftApp {
         }
         self.rec.level = self.recorder.as_mut().map_or(0.0, |recorder| recorder.level());
         self.rec.clipped |= self.rec.level >= CLIP;
+        if self.take.is_none() {
+            self.rec.live.clear();
+        } else if self.transport.playing {
+            let tick = self.transport.tick as f32;
+            // A loop wrapped: the next pass is drawn afresh.
+            if self.rec.live.last().is_some_and(|&(last, _)| tick < last) {
+                self.rec.live.clear();
+            }
+            // The drawn level rises at once and falls softly, so the wave does not flicker.
+            let held = self.rec.live.last().map_or(0.0, |&(_, level)| level * 0.82);
+            self.rec.live.push((tick, self.rec.level.max(held)));
+        }
         if let Some(info) = self.recorder.as_mut().and_then(|recorder| recorder.poll_input()) {
             self.rec.input = info;
         }

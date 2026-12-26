@@ -1035,6 +1035,13 @@ pub struct Send {
     pub sidechain: bool,
 }
 
+/// The most a band of a track's equalizer boosts or cuts, in dB.
+pub const TRACK_EQ_DB: f32 = 18.0;
+/// The longest a track can be played late, in milliseconds.
+pub const MAX_TRACK_DELAY_MS: f32 = 500.0;
+/// The bands of a track's equalizer: their frequencies in Hz (low shelf, peak, high shelf).
+pub const TRACK_EQ_HZ: [f32; 3] = [200.0, 1000.0, 5000.0];
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Insert {
@@ -1052,6 +1059,10 @@ pub struct Insert {
     pub swap: bool,
     /// Stereo width, before the level and pan: 0 = mono, 1 = as it comes, 2 = twice the side signal.
     pub width: f32,
+    /// The track's own three-band equalizer (low, mid, high), in dB, after the effects.
+    pub eq: [f32; 3],
+    /// How late the track is played, in milliseconds, to line it up with the others by ear.
+    pub delay_ms: f32,
     pub muted: bool,
     pub solo: bool,
     pub effects: Vec<EffectSlot>,
@@ -1062,9 +1073,9 @@ pub struct Insert {
 
 impl PartialEq for Insert {
     fn eq(&self, other: &Self) -> bool {
-        let Insert { instance: _, name, color, volume, pan, invert, swap, width, muted, solo, effects, to_master, sends } = self;
+        let Insert { instance: _, name, color, volume, pan, invert, swap, width, eq, delay_ms, muted, solo, effects, to_master, sends } = self;
         (name, color, volume, pan, invert, swap, width, muted, solo, effects, to_master, sends)
-            == (
+            .eq(&(
                 &other.name,
                 &other.color,
                 &other.volume,
@@ -1077,7 +1088,9 @@ impl PartialEq for Insert {
                 &other.effects,
                 &other.to_master,
                 &other.sends,
-            )
+            ))
+            && *eq == other.eq
+            && *delay_ms == other.delay_ms
     }
 }
 
@@ -1092,6 +1105,8 @@ impl Default for Insert {
             invert: false,
             swap: false,
             width: 1.0,
+            eq: [0.0; 3],
+            delay_ms: 0.0,
             muted: false,
             solo: false,
             effects: Vec::new(),

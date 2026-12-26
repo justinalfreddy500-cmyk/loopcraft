@@ -117,6 +117,8 @@ pub(super) struct ClipLaneData<'a> {
     lines: Vec<Curve>,
     /// The strip's tool: under the pencil an automation clip is drawn in.
     tool: Tool,
+    /// Whether the audio clips show their fade and gain handles.
+    handles: bool,
     /// Clip pairs (fading out, fading in) that cross over: the second starts inside the first,
     /// which fades out into it.
     crossings: Vec<(usize, usize)>,
@@ -140,7 +142,7 @@ impl ClipLaneData<'_> {
                     enabled: shown.enabled,
                     // The whole sample under an audio clip: the lane's trim and slip stop at it.
                     source: shown.sample.as_ref().map(|sample| sample_range(project, clip, &sample.buffer)),
-                    handles: audio.then(|| {
+                    handles: (audio && self.handles).then(|| {
                         let mut handles =
                             ClipHandles::new(gain_position(clip.audio.gain), grid::tick(clip.audio.fade_in as f32), grid::tick(clip.audio.fade_out as f32));
                         handles.gain_origin = Some(clip.audio.gain);
@@ -233,7 +235,7 @@ impl ClipLaneData<'_> {
             let ticks = sample_ticks(self.project, clip, &sample.buffer);
             let inner = Rect::from_min_size(pos2(picture.left() - lead(clip, ticks) * ppt, picture.top()), vec2((ticks * ppt).max(1.0), picture.height()));
             if let Some(peaks) = sample.peaks(cx.painter.ctx(), self.project, inner.width()) {
-                plots::waveform_from(cx, inner, &peaks, clip.audio.reversed);
+                plots::waveform_from(cx, inner, &peaks, clip.audio.reversed, clip.audio.gain);
             }
         }
         let (audio, top, floor) = (clip.audio, picture.top(), picture.bottom());
@@ -337,7 +339,8 @@ pub(super) fn lane_data<'a>(session: &loopcraft_engine::Session, project: &'a Pr
         }
     }
     let tool = session.view.arrange.tool;
-    ClipLaneData { project, revision, track, shown, lines, tool, crossings }
+    let handles = !session.view.arrange.hide_handles;
+    ClipLaneData { project, revision, track, shown, lines, tool, handles, crossings }
 }
 
 /// Where automation clip `clip` puts its curve's start on the lane's axis: the clip's start less

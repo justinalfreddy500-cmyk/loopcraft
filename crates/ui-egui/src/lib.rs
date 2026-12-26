@@ -64,6 +64,7 @@ mod plugin_picker;
 mod project_picker;
 mod rack;
 mod readout;
+mod recask;
 mod recording;
 mod render;
 #[cfg(test)]
@@ -114,6 +115,9 @@ const APP_ID: &str = "ai.storyteller.loopcraft";
 pub trait AudioRecorder {
     fn start(&mut self, file: TakeFile) -> Result<(), String>;
     fn stop(&mut self) -> Result<TakeFile, String>;
+    /// Opens the input ahead of a take (during the count-in), so the take misses nothing of the
+    /// song's first beat; `false` lets it go again if nothing else uses it.
+    fn warm(&mut self, _on: bool) {}
     /// Whether the round-trip take can be read once the listening interval has elapsed.
     /// Live inputs write as they go. A host delivering a whole block can defer the read
     /// until that block arrives, without blocking the window.
@@ -337,6 +341,15 @@ pub(crate) fn clock_time(secs: f64) -> String {
     format!("{}:{:02}:{:02}", cs / 6000, cs / 100 % 60, cs % 100)
 }
 
+/// Keys a command has beside its own: FL Studio's R records, as Shift+R does while the typing
+/// keyboard plays the bare letters.
+fn second_keys(id: &str) -> &'static [&'static str] {
+    match id {
+        "transport.record" => &["R"],
+        _ => &[],
+    }
+}
+
 /// An engine command as the keymap knows it: in its scope, under its menu path, bound to its own
 /// shortcut.
 fn command_def(command: &loopcraft_engine::Command, platform: Platform) -> CommandDef {
@@ -349,10 +362,12 @@ fn command_def(command: &loopcraft_engine::Command, platform: Platform) -> Comma
     if !command.menu.is_empty() {
         def = def.with_path(command.menu.split('/').map(str::to_string).collect());
     }
-    match binding_of(command.shortcut, platform) {
-        Some(binding) => def.with_default(binding),
-        None => def,
+    for text in std::iter::once(command.shortcut).chain(second_keys(command.id).iter().copied()) {
+        if let Some(binding) = binding_of(text, platform) {
+            def = def.with_default(binding);
+        }
     }
+    def
 }
 
 /// Every command the keymap and the app catalog know: the engine's, then the user's `scripts`
@@ -438,6 +453,11 @@ pub struct LoopcraftApp {
     /// Record is armed (as the session had it when the frame began): notes played on the typing
     /// keyboard and on MIDI inputs are written into the playing pattern.
     recording: bool,
+    /// The "what would you like to record?" window is open, and whether Record stops asking.
+    record_ask: bool,
+    record_no_ask: bool,
+    /// Audio was chosen with no audio track yet: the window asks for the input. Whether to write knob moves too.
+    record_pick: Option<bool>,
     /// The lead-in the transport was in when the frame began: playing, but counting in or waiting.
     lead: LeadIn,
     /// The note-recording pass as the last frame saw it: whether one ran (over the song or the
@@ -504,6 +524,10 @@ pub struct LoopcraftApp {
     pub(crate) soundfont_menu: Option<usize>,
     /// The page each open plugin editor shows.
     pub(crate) plugin_pages: std::collections::HashMap<PluginTarget, usize>,
+    /// The open plugin editors shown in an OS window of their own (FL Studio's Detached) and each
+    /// editor's spare settings (its A/B state).
+    pub(crate) plugin_detached: Vec<PluginTarget>,
+    pub(crate) plugin_spare: std::collections::HashMap<PluginTarget, Vec<f32>>,
     /// The pad each drum kit shows (by channel id), and the pad copied (channel id and pad).
     pub(crate) pad_selected: std::collections::HashMap<u32, usize>,
     pub(crate) pad_copied: Option<(u32, usize)>,
@@ -599,6 +623,9 @@ impl LoopcraftApp {
             recovery: false,
             last_autosave: 0.0,
             recording: false,
+            record_ask: false,
+            record_no_ask: false,
+            record_pick: None,
             lead: LeadIn::None,
             pass: (None, 0.0),
             recording_move: None,
@@ -633,6 +660,8 @@ impl LoopcraftApp {
             rack_graph_kind: rack::Graph::default(),
             soundfont_menu: None,
             plugin_pages: Default::default(),
+            plugin_detached: Vec::new(),
+            plugin_spare: Default::default(),
             pad_selected: Default::default(),
             pad_copied: None,
             copied: false,
@@ -839,6 +868,16 @@ impl LoopcraftApp {
         // command comes before Quantize even if the playlist still has keyboard focus.
         self.piano.capture_color_shortcut(ctx, &self.keymap, &raw.events, self.session.view.piano_roll && !recording);
         self.playlist.capture_quantize(ctx, &self.keymap);
+        // Space is Play/Stop wherever the last click was, as in FL Studio: a button or track that
+        // kept the keyboard would take the press for itself.
+        let space = raw.events.iter().any(|e| matches!(e, egui::Event::Key { key: egui::Key::Space, pressed: true, modifiers, .. } if modifiers.is_none()));
+        if space && !recording && !ctx.text_edit_focused() && !widgets::menu_or_modal_open(ctx) && !self.dialogs.shows_modal() {
+            ctx.memory_mut(|memory| {
+                if let Some(id) = memory.focused() {
+                    memory.surrender_focus(id);
+                }
+            });
+        }
         // Key dispatch can consume Escape before a surface sees its held pointer.
         // Observe it without taking it from the focused control or an open dialog.
         self.gesture_escape = raw.events.iter().any(|e| matches!(e, egui::Event::Key { key: egui::Key::Escape, pressed: true, .. }))
@@ -970,9 +1009,11 @@ impl LoopcraftApp {
     fn end_take(&mut self) {
         let (Some(pos), Some(recorder)) = (self.take.take(), self.recorder.as_mut()) else { return };
         let (waited, stopped, saved) = (std::mem::take(&mut self.waited), recorder.stop(), loopcraft_engine::prefs::stored());
+        let mut silent = false;
         let kept = stopped.and_then(|mut file| {
             let committed = file.read().and_then(|audio| {
                 let audio = recording::chosen(audio, saved.input_channel as usize, saved.input_stereo, saved.mono_files);
+                silent = audio.channels.iter().all(|channel| channel.iter().all(|s| *s == 0.0));
                 let (start, take) = self.take_plan(pos, audio.sample_rate, waited);
                 self.session.commit_take(if waited { heard(audio) } else { audio }, start, &take)
             });
@@ -985,6 +1026,7 @@ impl LoopcraftApp {
         });
         match kept {
             Ok(Some(trouble)) => self.status = format!("Audio recording: {trouble}"),
+            Ok(None) if silent => self.status = "The take is silent: check the input picked, its level, and that Windows lets desktop apps use the microphone".into(),
             Ok(None) if self.rec.clipped => self.status = "The input clipped during this take: turn it down and record the take again".into(),
             Ok(None) => self.status.clear(),
             Err(e) => self.status = format!("Audio recording: {e}"),
@@ -1016,7 +1058,12 @@ impl LoopcraftApp {
         if waiting && self.take.is_some() && self.rec.level > INPUT_THRESHOLD {
             self.session.with_renderer(|r| r.go());
         }
+        let counting = self.recording && self.session.record_audio && self.transport.playing && self.lead == LeadIn::Count;
         let want = self.recording && self.session.record_audio && self.transport.playing && self.lead != LeadIn::Count;
+        // Kept open from the count-in into the take that follows it.
+        if let Some(recorder) = self.recorder.as_mut() {
+            recorder.warm(counting || want);
+        }
         if want == std::mem::replace(&mut self.capture_wanted, want) {
             return;
         }
@@ -1078,6 +1125,19 @@ impl LoopcraftApp {
         }
         match self.session.execute(id, &params) {
             Ok(v) => {
+                // Arming Record alone records nothing: say what is still to do.
+                if id == "transport.record"
+                    && v["on"] == true
+                    && params["play"] != false
+                    && self.session.record_audio
+                    && !self.session.with_renderer(|r| r.playing)
+                {
+                    self.status = if self.session.song_mode {
+                        "Record is armed: press Play (Space) to start recording".into()
+                    } else {
+                        "Record is armed: switch to song mode (L), then press Play (Space)".into()
+                    };
+                }
                 // A copy or cut that took something leaves text on the system clipboard (at the
                 // end of the pass), so that the paste that follows reaches us: a window system
                 // drops a paste on an empty clipboard.
@@ -1754,6 +1814,10 @@ impl LoopcraftApp {
     fn begin_frame(&mut self, ctx: &egui::Context) {
         self.now = ctx.input(|i| i.time);
         self.rec.frame = ctx.cumulative_frame_nr();
+        if self.settings.persistent() {
+            settings::watch_devices(self);
+            ctx.request_repaint_after(std::time::Duration::from_secs(2));
+        }
         // The spectra are asked for by the analyser editors that are open (`plugin::spectrum`).
         let windows = &self.plugin_windows;
         self.heard.spectra.retain(|(insert, slot, _)| windows.contains(&PluginTarget::Effect(*insert, *slot)));
@@ -1821,7 +1885,7 @@ impl LoopcraftApp {
     fn desk_body(&mut self, ui: &mut egui::Ui) {
         // Each part in a frame of its own (`widgets::shown_apart`): the dock nests every panel,
         // and must not hold the dialogs' frames while it does.
-        let parts: [fn(&mut LoopcraftApp, &mut egui::Ui); 14] = [
+        let parts: [fn(&mut LoopcraftApp, &mut egui::Ui); 15] = [
             dock::Desk::show,
             export::show,
             render::show,
@@ -1832,6 +1896,7 @@ impl LoopcraftApp {
             composer::show,
             pianotools::show,
             audioedit::show,
+            recask::show,
             autoedit::show,
             welcome::show,
             jobs::show,

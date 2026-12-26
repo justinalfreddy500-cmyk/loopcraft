@@ -9,7 +9,7 @@ use std::cell::{Cell, RefCell};
 use craft::audio::ui::controls::Fader;
 use craft::audio::ui::meter::{ChannelLevel, MeterBridge, MeterLook, MeterScale, MeterZones, ScaleSide};
 use craft::audio::ui::mixer::{ChannelStrip, NameTurn, RouteKind, StripLayout, StripRoute, StripRow, StripWidth, fader_meter};
-use craft::behavior::{ColumnKey, ColumnWidth, DisplayOrder, DragModifier, DragModifiers, DropOperation, EditEvent, IconId, ItemSource, NavShape, Roving};
+use craft::behavior::{Axis, ColumnKey, ColumnWidth, DisplayOrder, DragModifier, DragModifiers, DropOperation, EditEvent, IconId, ItemSource, NavShape, Roving};
 use craft::theme::variant::{Emphasis, Tone};
 use craft::theme::{Contrast, Mode, Opacity, Rgba, Srgba, Variant, over};
 use craft::ui::buttons::{Button, IconButton};
@@ -29,10 +29,11 @@ use craft::ui::runtime::focus::{self, FocusTarget, focus_in_run};
 use craft::ui::runtime::measure;
 use craft::ui::style::{DataColor, StyleCx, SurfaceKind};
 use craft::ui::text::TextField;
-use craft::ui::value_drag::{AngleDial, DialDrag, DialFill, DialSize, SliderCapLook, SliderScale, TrackPress};
+use craft::ui::value_drag::{AngleDial, DialDrag, DialFill, DialSize, Slider, SliderCapLook, SliderScale, SliderThumb, TrackPress};
 use egui::{Pos2, Rect, Response, Ui};
 use loopcraft_engine::{MixerLayout, Session, presets, userpresets};
-use loopcraft_project::{EffectSlot, MAX_EFFECTS, Project};
+use loopcraft_dsp::{Biquad, BiquadKind};
+use loopcraft_project::{EffectSlot, MAX_EFFECTS, MAX_TRACK_DELAY_MS, Project, TRACK_EQ_DB, TRACK_EQ_HZ};
 use serde_json::{Value, json};
 
 use crate::dialogs::Then;
@@ -237,6 +238,9 @@ struct Desk<'a> {
     meters: &'a [[f32; 2]],
     layout: MixerLayout,
     acts: &'a RefCell<Vec<Act>>,
+    inputs: crate::settings::InputChoices,
+    /// The mixer track takes are recorded through, when a track linked to one is armed.
+    armed: Option<usize>,
 }
 
 impl Desk<'_> {
@@ -333,7 +337,11 @@ pub(super) fn show(app: &mut LoopcraftApp, ui: &mut Ui, model: StripModel) {
     let (bank, rack) = column_widths(ui, layout);
     let mut search = std::mem::take(&mut app.mixer.search);
     let acts = RefCell::new(Vec::new());
+    let inputs = crate::settings::input_choices(app);
+    let armed = app.session.view.arrange.armed.and_then(|t| project.tracks.get(t)).and_then(|t| t.insert);
     let desk = Desk {
+        inputs,
+        armed,
         model,
         project: &project,
         selected,
@@ -855,6 +863,17 @@ fn draw_strip(inputs: &mut StripInputs<'_>, ui: &mut Ui) -> [Option<egui::Id>; 3
     // Autoscrolling can take the strip's head under the panel title. Only the visible part
     // of the strip may accept a drop or draw the outline.
     let rect = out.response.rect.intersect(ui.clip_rect());
+    // A picked color fills the whole strip, as it does the tracks linked to it. Added light, so
+    // the strip's controls stay readable.
+    if i != 0 && ins.color != loopcraft_project::Insert::default().color {
+        let [r, g, b] = ins.color.map(|c| (u16::from(c) * 3 / 10) as u8);
+        ui.painter().rect_filled(rect, 0.0, egui::Color32::from_rgb_additive(r, g, b));
+    }
+    // The armed track wears a red ring at its foot.
+    if desk.armed == Some(i) {
+        let at = egui::pos2(rect.center().x, rect.bottom() - 30.0);
+        ui.painter().circle(at, 6.0, egui::Color32::from_rgb(214, 62, 62), egui::Stroke::new(2.0, egui::Color32::from_rgb(255, 190, 190)));
+    }
     let zone = DropZone::new(ui.layer_id(), rect);
     if let Some((command, params)) = drag::zone_target(ui, out.response.id.with("drop"), zone, &StripDrop { insert: i, rect }) {
         desk.exec(command, params);
@@ -916,6 +935,9 @@ fn strip_menu(ui: &mut Ui, desk: &Desk<'_>, i: usize, opener: &Response, menu: &
         }
         if let Some(color) = widgets::color_menu(ui, menu, ins.color) {
             picked = Some(("mixer.set", json!({"insert": i, "color": color})));
+        }
+        if item(ui, menu, "randomColor", "Random color", true) {
+            picked = Some(("mixer.set", json!({"insert": i, "color": widgets::random_color(ins.color)})));
         }
         if item(ui, menu, "solo", if ins.solo { "Unsolo" } else { "Solo" }, i > 0) {
             picked = Some(("mixer.set", json!({"insert": i, "solo": !ins.solo})));
@@ -1076,45 +1098,135 @@ fn send(ui: &mut Ui, desk: &Desk<'_>, i: usize) {
     });
 }
 
-/// Lists both directions for the selected track. These labels are a monitor;
-/// the switches and level dials on the destination strips make changes.
-fn routing_overview(ui: &mut Ui, desk: &Desk<'_>) {
-    let selected = desk.selected;
-    let project = desk.project;
-    let mut routes = Vec::new();
-    for (source, track) in project.mixer.iter().enumerate().skip(1) {
-        let details = track.sends.iter().filter(|send| send.level > 0.0)
-            .map(|send| (send.to, send.sidechain, send.level))
-            .chain(track.to_master.then_some((0, false, 1.0)));
-        for (target, sidechain, level) in details {
-            if source == selected || target == selected {
-                let direction = if source == selected { "OUT" } else { "IN" };
-                let kind = if sidechain { "Sidechain" } else { "Audio" };
-                routes.push(format!("{direction} · {} › {} · {kind} · {} dB", name_of(project, source), name_of(project, target), db(level)));
-            }
-        }
-    }
-    routes.sort_by_key(|route| !route.starts_with("OUT"));
-    let button = Button::new(format!("Routing · {}", routes.len()))
-        .automation_key("mixer.routingOverview")
-        .tooltip("Inspect this track's incoming and outgoing audio sends and sidechains.")
+/// The selected track's input, above its effects: one box that lists the devices and channels, as
+/// FL Studio's mixer. Picking one arms the track; "(none)" disarms it.
+fn input_row(ui: &mut Ui, desk: &Desk<'_>, insert: usize) {
+    let on = desk.armed == Some(insert);
+    let label = if on { crate::settings::input_label() } else { "(none)".to_owned() };
+    let button = Button::new(label)
+        .icon(IconSpec::svg(crate::glyphs::Icon::AudioInput.id()))
+        .frame(craft::ui::buttons::ButtonFrame::Dropdown)
+        .sizing(Sizing::FillWidth)
+        .automation_key("mixer.input")
+        .tooltip("Input: the microphone or line this track records. Picking one arms the track.")
         .show(ui);
-    if let Some(route) = routes.first() {
-        Text::new(route.clone()).elide(Elide::End).show(ui);
-    }
-    Menu::new("Routing")
+    let picked = Menu::new("Input")
         .opened_by(&button.response, craft::ui::contract::Trigger::Click)
         .show(ui, |ui, _| {
-            if routes.is_empty() {
-                let _ = MenuItem::heading("No active routes").show(ui);
-            }
-            for route in &routes {
-                let _ = MenuItem::heading(route.clone()).show(ui);
-            }
-        });
+            let none = MenuItem::new("(none)").radio_mark(!on).automation_key("mixer.input.none").show(ui).ran;
+            Divider::horizontal().show(ui);
+            let picked = crate::settings::input_rows(ui, "mixer.input", &desk.inputs, on);
+            picked.map(Some).or_else(|| none.then_some(None))
+        })
+        .inner
+        .flatten();
+    match picked {
+        Some(Some(params)) => {
+            desk.exec("options.set", params);
+            desk.exec("mixer.arm", json!({"insert": insert, "on": true}));
+        }
+        Some(None) => desk.exec("mixer.arm", json!({"insert": insert, "on": false})),
+        None => {}
+    }
 }
 
-/// At least ten rows and a free row after the last effect until the rack is full.
+/// The selected track's output, under its effects. Only the master reaches the sound card.
+fn output_row(ui: &mut Ui, desk: &Desk<'_>, insert: usize) {
+    let label = if insert == 0 { crate::settings::output_label() } else { "(none)".to_owned() };
+    let button = Button::new(format!("Out: {label}"))
+        .automation_key("mixer.output")
+        .tooltip("The sound card output. The other tracks are heard through the master.")
+        .show(ui);
+    let picked = Menu::new("Output")
+        .opened_by(&button.response, craft::ui::contract::Trigger::Click)
+        .show(ui, |ui, _| {
+            if insert == 0 {
+                return crate::settings::output_rows(ui, "mixer.output", &desk.inputs);
+            }
+            let _ = MenuItem::new("(none)").radio_mark(true).automation_key("mixer.output.none").show(ui);
+            let _ = MenuItem::heading("Heard through the Master").show(ui);
+            None
+        })
+        .inner
+        .flatten();
+    if let Some(params) = picked {
+        desk.exec("options.set", params);
+    }
+}
+
+/// The track's own equalizer, under its effects: the curve it makes and a fader per band.
+fn equalizer(ui: &mut Ui, desk: &Desk<'_>, insert: usize, gains: [f32; 3]) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 44.0), egui::Sense::hover());
+    let visuals = ui.visuals();
+    let (back, grid, curve) = (visuals.extreme_bg_color, visuals.widgets.noninteractive.bg_stroke.color, visuals.selection.stroke.color);
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 2.0, back);
+    painter.hline(rect.x_range(), rect.center().y, egui::Stroke::new(1.0, grid));
+    let sr = 48_000.0;
+    let bands: Vec<Biquad> = gains
+        .iter()
+        .zip(TRACK_EQ_HZ)
+        .enumerate()
+        .map(|(n, (db, hz))| {
+            let mut band = Biquad::default();
+            band.set(BiquadKind::eq_band(n, 3), hz, 0.7, *db, sr);
+            band
+        })
+        .collect();
+    let line: Vec<Pos2> = (0..=64)
+        .map(|i| {
+            let part = i as f32 / 64.0;
+            let hz = 20.0 * 1000f32.powf(part);
+            let db: f32 = bands.iter().map(|band| band.magnitude_db(hz, sr)).sum();
+            let y = rect.center().y - (db / TRACK_EQ_DB).clamp(-1.0, 1.0) * (rect.height() * 0.5 - 2.0);
+            Pos2::new(rect.left() + part * rect.width(), y)
+        })
+        .collect();
+    painter.add(egui::Shape::line(line, egui::Stroke::new(1.5, curve)));
+    widgets::built_apart(|| Row::new().fill_width().gap(Gap::Tight).pad(Pad::Control).pad_edges(PadEdges::Inline)).show(ui, |ui, _| {
+        for (n, (key, name)) in [("eq_low", "Low"), ("eq_mid", "Mid"), ("eq_high", "High")].into_iter().enumerate() {
+            let value = gains.get(n).copied().unwrap_or(0.0);
+            let id = format!("mixer.{key}");
+            let out = Slider::new(Bind::given(f64::from(value)).reset(0.0), -f64::from(TRACK_EQ_DB)..=f64::from(TRACK_EQ_DB))
+                .label(format!("{name} EQ"))
+                .axis(Axis::Y)
+                .thumb(SliderThumb::Cap)
+                .value_text(format!("{value:+.1} dB"))
+                .automation_key(id.clone())
+                .tooltip(format!("{name} band of this track's equalizer: {value:+.1} dB. Double-click to reset."))
+                .show(ui);
+            for (to, drag) in gesture::steps(&out.events, &id) {
+                let mut params = json!({"insert": insert});
+                params[key] = json!(to as f32);
+                desk.exec("mixer.set", with_drag(params, drag));
+            }
+        }
+    });
+}
+
+/// How late the track is played, above its output, as FL Studio's track time offset.
+fn delay_row(ui: &mut Ui, desk: &Desk<'_>, insert: usize, delay: f32) {
+    widgets::built_apart(|| Row::new().fill_width().gap(Gap::Tight).pad(Pad::Control).pad_edges(PadEdges::Inline)).show(ui, |ui, _| {
+        let reading = format!("{delay:.0} ms");
+        let out = AngleDial::new(Bind::given(f64::from(delay)).reset(0.0))
+            .range(0.0..=f64::from(MAX_TRACK_DELAY_MS))
+            .step(1.0)
+            .drag(DialDrag::Relative)
+            .sweep(135.0)
+            .fill(DialFill::FromStart)
+            .label("Track delay")
+            .value_text(reading.clone())
+            .automation_key("mixer.delay")
+            .tooltip(format!("Track delay: this track plays {reading} late. Double-click to reset."))
+            .show(ui);
+        Text::new(format!("Delay {reading}")).show(ui);
+        for (to, drag) in gesture::steps(&out.events, "mixer.delay") {
+            desk.exec("mixer.set", with_drag(json!({"insert": insert, "delay_ms": to as f32}), drag));
+        }
+    });
+}
+
+/// Ten rows, as FL Studio's mixer; more only for a file that already holds more effects.
 struct Slots<'a>(&'a [EffectSlot]);
 
 fn effect_name(fx: &EffectSlot) -> &str {
@@ -1123,7 +1235,7 @@ fn effect_name(fx: &EffectSlot) -> &str {
 
 impl DisplayOrder<usize> for Slots<'_> {
     fn len(&self) -> usize {
-        self.0.len().saturating_add(1).clamp(SLOTS, MAX_EFFECTS)
+        self.0.len().clamp(SLOTS, MAX_EFFECTS)
     }
 
     fn key(&self, at: usize) -> usize {
@@ -1208,7 +1320,9 @@ fn effects(ui: &mut Ui, desk: &Desk<'_>, width: LeastWidth, search: &mut String)
                 desk.exec("mixer.layout", json!({}));
             }
         });
-        routing_overview(ui, desk);
+        if insert != 0 {
+            input_row(ui, desk, insert);
+        }
         let mixes = RefCell::new(Vec::new());
         let ctx = ui.ctx().clone();
         let columns = vec![ColumnSpec::toggle(ENABLED, Label::Empty, ToggleColumn::default()), ColumnSpec::new(NAME, Label::Empty, ColumnWidth::fill(1.0))];
@@ -1304,6 +1418,9 @@ fn effects(ui: &mut Ui, desk: &Desk<'_>, width: LeastWidth, search: &mut String)
                 _ => {}
             }
         }
+        equalizer(ui, desk, insert, ins.eq);
+        delay_row(ui, desk, insert, ins.delay_ms);
+        output_row(ui, desk, insert);
         for (s, mix, out) in mixes.into_inner() {
             for (value, drag) in gesture::steps(&out.events, &mix) {
                 desk.exec("mixer.effect", with_drag(json!({"insert": insert, "slot": s, "mix": value as f32}), drag));
@@ -2496,8 +2613,8 @@ mod tests {
             rig.run("mixer.addEffect", json!({"insert":2,"kind":"delay"}));
         }
         wheel(&mut rig, -1000.0);
-        rig.click("mixer.slot10");
-        rig.click("mixer.slot10.menu.chorus");
+        // Ten rows on screen: an eleventh effect comes from a command or a file.
+        rig.run("mixer.addEffect", json!({"insert":2,"kind":"chorus"}));
         assert_eq!((kinds(&rig).len(), kinds(&rig)[10]), (11, "chorus"));
         rig.h.state_mut().plugin_windows.clear();
         rig.run("mixer.copyEffect", json!({"insert":2,"slot":10}));

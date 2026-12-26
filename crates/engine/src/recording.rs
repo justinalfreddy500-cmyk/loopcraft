@@ -77,12 +77,28 @@ pub const COMMANDS: &[Command] = &[
         arm_track,
     )),
     cmd(
+        "mixer.arm",
+        "Arm mixer track for recording",
+        "",
+        "",
+        "insert, on? (toggles when omitted): arms the playlist track linked to the mixer track, linking a free one when none is",
+        arm_insert,
+    ),
+    cmd(
         "playlist.prepareVoiceTrack",
         "Prepare voice track",
         "",
         "",
         "track (arm for audio and link to a named mixer insert, creating one if needed)",
         prepare_voice_track,
+    ),
+    cmd(
+        "playlist.instrumentTrack",
+        "Instrument track",
+        "",
+        "",
+        "track, kind? (a generator plugin id: adds it as a channel) or channel? (uses that channel); links both to a mixer insert",
+        instrument_track,
     ),
     cmd(
         "playlist.routeExistingAudio",
@@ -411,6 +427,37 @@ fn arm_track(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"armed": s.view.arrange.armed}))
 }
 
+/// Arming from the mixer: takes are kept on a playlist track linked to the mixer track, so they
+/// play back through it.
+fn arm_insert(s: &mut Session, p: &Value) -> Result<Value> {
+    let insert = index(p, "insert", s.insert)?;
+    if insert == 0 || insert >= s.project.mixer.len() {
+        return Err(Error::BadParam(format!("mixer track {insert} cannot be armed")));
+    }
+    let linked = |t: usize| s.project.tracks.get(t).is_some_and(|track| track.insert == Some(insert));
+    let armed = s.view.arrange.armed.is_some_and(linked);
+    if !flag(p, "on")?.unwrap_or(!armed) {
+        if armed {
+            s.view.arrange.armed = None;
+        }
+        return Ok(json!({"armed": s.view.arrange.armed}));
+    }
+    let unlocked = |t: &usize| s.project.tracks.get(*t).is_some_and(|track| !track.locked);
+    let track = (0..s.project.tracks.len()).find(|t| linked(*t) && unlocked(t)).or_else(|| {
+        (0..s.project.tracks.len())
+            .find(|t| unlocked(t) && s.project.tracks[*t].insert.is_none() && !s.project.clips.iter().any(|clip| clip.track == *t))
+    });
+    let track = track.ok_or_else(|| Error::BadParam("there is no empty playlist track to record on".into()))?;
+    if s.project.tracks[track].insert != Some(insert) {
+        let project = s.edit();
+        project.tracks[track].insert = Some(insert);
+        let own = project.tracks[track].color;
+        crate::colorlink::join(project, insert, own);
+    }
+    s.view.arrange.armed = Some(track);
+    Ok(json!({"armed": track}))
+}
+
 fn prepare_voice_track(s: &mut Session, p: &Value) -> Result<Value> {
     let track = crate::arrange::track_at(s, p)?;
     let row = &s.project.tracks[track];
@@ -430,6 +477,33 @@ fn prepare_voice_track(s: &mut Session, p: &Value) -> Result<Value> {
     arm_track(s, &json!({"track": track, "on": true}))?;
     s.record_audio = true;
     Ok(json!({"track": track, "insert": insert, "recordAudio": true}))
+}
+
+/// FL Studio's "Instrument track": an instrument channel and a playlist track that share a mixer
+/// insert, all named after the instrument.
+fn instrument_track(s: &mut Session, p: &Value) -> Result<Value> {
+    let track = crate::arrange::track_at(s, p)?;
+    if s.project.tracks[track].locked {
+        return Err(Error::BadParam("Unlock this track first".into()));
+    }
+    let channel = if let Some(kind) = p.get("kind") {
+        let added = crate::bounce::sub(s, "channel.add", &json!({ "kind": kind }))?;
+        added["channel"].as_u64().ok_or_else(|| Error::BadParam("The instrument was not added".into()))? as usize
+    } else {
+        index(p, "channel", s.channel)?
+    };
+    let found = s.project.channels.get(channel).ok_or_else(|| missing("channel", channel))?;
+    let (name, mut insert) = (found.name.clone(), found.insert);
+    // A channel on the master gets an insert of its own.
+    if insert == 0 {
+        insert = s.project.mixer.len();
+        crate::bounce::sub(s, "mixer.addInsert", &json!({}))?;
+        crate::bounce::sub(s, "mixer.set", &json!({"insert": insert, "name": name}))?;
+        s.edit().channels[channel].insert = insert;
+    }
+    crate::bounce::sub(s, "playlist.track", &json!({"track": track, "insert": insert, "name": name}))?;
+    s.channel = channel;
+    Ok(json!({"track": track, "channel": channel, "insert": insert}))
 }
 
 fn route_existing_audio(s: &mut Session, p: &Value) -> Result<Value> {
@@ -583,6 +657,18 @@ impl Session {
         let track = armed.unwrap_or_else(|| free_track(&self.project));
         let insert = self.project.tracks.get(track).and_then(|target| target.insert)
             .or_else(|| armed.and_then(|track| lone_insert(&self.project, track)));
+        // A take that starts inside an earlier clip does not land on top of it: it goes to the next
+        // track that is free there, through the same mixer track, as in FL Studio.
+        let tick_secs = loopcraft_audio::ticks_to_secs(&self.project, 1);
+        let ends = |pass_start: u32, frames: usize| pass_start.saturating_add((frames as f64 / f64::from(audio.sample_rate) / tick_secs) as u32);
+        let taken = |t: usize| {
+            passes.iter().any(|pass| {
+                let end = ends(pass.start, pass.frames.len()).max(pass.start.saturating_add(1));
+                self.project.clips.iter().any(|c| c.track == t && c.start < end && pass.start < c.end())
+            })
+        };
+        let open = |t: &usize| self.project.tracks.get(*t).is_some_and(|row| !row.locked && (row.insert.is_none() || row.insert == insert)) && !taken(*t);
+        let track = if armed.is_some() && taken(track) { (track + 1..self.project.tracks.len()).find(open).unwrap_or(track) } else { track };
         let group = if passes.len() > 1 { crate::workspace::free_group(&self.project.clips.iter().map(|c| c.group).collect()) } else { 0 };
         let (last, mut out, mut clips, mut step) = (passes.len() - 1, Value::Null, Vec::new(), String::new());
         for (n, pass) in passes.into_iter().enumerate() {
@@ -1069,6 +1155,20 @@ mod tests {
         assert_eq!(takes(&s, 8), [(300, false, 1000, 0), (0, false, 1000, 0)]);
         s.commit_take(counted(48000 * 60), 0, &Take { lap: Some((0, 1)), ..lap }).unwrap();
         assert_eq!(s.project.clips.len(), 10 + MAX_PASSES);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_second_take_over_the_first_goes_to_the_next_free_track() {
+        let (mut s, dir) = timed("stacked");
+        s.execute("mixer.arm", &json!({"insert": 3, "on": true})).unwrap();
+        let armed = s.view.arrange.armed.unwrap() as u64;
+        assert_eq!(s.project.tracks[armed as usize].insert, Some(3));
+        let first = s.commit_take(sine(48000), 0, &Take::default()).unwrap();
+        let second = s.commit_take(sine(48000), 0, &Take::default()).unwrap();
+        assert_eq!(first["track"].as_u64(), Some(armed));
+        assert!(second["track"].as_u64().unwrap() > armed);
+        assert_eq!(s.project.channels.last().unwrap().insert, 3);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

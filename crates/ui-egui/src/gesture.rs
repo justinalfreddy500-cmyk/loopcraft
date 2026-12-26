@@ -19,6 +19,11 @@ pub(crate) struct Placement<T> {
 }
 
 impl<T> Placement<T> {
+    /// What is being placed.
+    pub(crate) fn target(&self) -> &T {
+        &self.target
+    }
+
     pub(crate) fn begin(ctx: &egui::Context, revision: u64, gesture: GestureId, target: T) -> Option<Self> {
         let input = craft::ui::runtime::pointer::press_state(ctx);
         let press = input.press.filter(|p| p.button == craft::behavior::PointerButton::Primary)?;

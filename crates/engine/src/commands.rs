@@ -66,7 +66,7 @@ pub(crate) const fn scoped(scope: &'static str, mut c: Command) -> Command {
 }
 
 pub const CORE: &[Command] = &[
-    no_history(cmd("file.new", "New", "File/New", "Ctrl+N", "", file_new)),
+    no_history(cmd("file.new", "New", "File/New", "", "", file_new)),
     no_history(cmd(
         "file.newFromTemplate",
         "Empty project",
@@ -79,10 +79,10 @@ pub const CORE: &[Command] = &[
     cmd("file.save", "Save", "File/Save", "Ctrl+S", "path?", file_save),
     cmd("file.saveAs", "Save as…", "File/Save as…", "Ctrl+Shift+S", "path", file_save_as),
     cmd("file.export", "WAV file…", "File/Export/WAV file…", "Ctrl+R", EXPORT_PARAMS, |s, p| export(s, p, Format::Wav, Split::Single)),
-    cmd("file.saveNewVersion", "Save new version", "File/Save new version", "Ctrl+Alt+S", "", file_save_new_version),
+    cmd("file.saveNewVersion", "Save new version", "File/Save new version", "Ctrl+N", "", file_save_new_version),
     no_history(cmd("file.revert", "Revert to saved", "File/Revert to saved", "", "", file_revert)),
     cmd("file.importMidi", "MIDI file…", "File/Import/MIDI file…", "", midiio::IMPORT_PARAMS, midiio::import_midi),
-    cmd("file.exportMidi", "MIDI file…", "File/Export/MIDI file…", "", midiio::EXPORT_PARAMS, midiio::export_midi),
+    cmd("file.exportMidi", "MIDI file…", "File/Export/MIDI file…", "Ctrl+Shift+M", midiio::EXPORT_PARAMS, midiio::export_midi),
     cmd("file.exportStems", "All channels as WAV files…", "File/Export/All channels as WAV files…", "", EXPORT_PARAMS, |s, p| {
         export(s, p, Format::Wav, Split::Channels)
     }),
@@ -102,13 +102,18 @@ pub const CORE: &[Command] = &[
         "name? (First Light when omitted: see file.demos)",
         crate::songs::open,
     )),
-    no_history(cmd("edit.undo", "Undo", "Edit/Undo", "Ctrl+Z", "", |s, _| Ok(json!({"changed": s.step_history(true)})))),
+    no_history(cmd("edit.undo", "Undo", "Edit/Undo", "Ctrl+Alt+Z", "", |s, _| Ok(json!({"changed": s.step_history(true)})))),
     no_history(cmd("edit.step", "Step through history", "", "", "steps (negative undoes, positive redoes)", |s, p| {
         let steps = need(p, "steps")? as i64;
         let done = (0..steps.unsigned_abs().min(1000)).take_while(|_| s.step_history(steps < 0)).count();
         Ok(json!({"moved": done}))
     })),
     no_history(cmd("edit.redo", "Redo", "Edit/Redo", "Ctrl+Shift+Z", "", |s, _| Ok(json!({"changed": s.step_history(false)})))),
+    // FL Studio's Ctrl+Z: takes the last edit back, and pressed again puts it back.
+    no_history(cmd("edit.undoRedo", "Undo or redo the last edit", "", "Ctrl+Z", "", |s, _| {
+        let back = !s.can_redo();
+        Ok(json!({"changed": s.step_history(back)}))
+    })),
     cmd("transport.play", "Play", "", "", "", |s, _| transport(s, Some(true))),
     cmd("transport.stop", "Stop", "", "", "", |s, _| transport(s, Some(false))),
     cmd("transport.toggle", "Play / stop", "", "Space", "", |s, _| transport(s, None)),
@@ -170,8 +175,8 @@ pub const CORE: &[Command] = &[
     }),
     cmd("transport.mode", "Pattern / song mode", "", "L", "mode? (song|pattern; toggles when omitted)", transport_mode),
     cmd("channel.add", "Add channel", "", "", "kind? (plugin id), name?, sample? (path), at? (the row it takes; the end when omitted)", channel_add),
-    cmd("channel.remove", "Delete channel", "", "", MANY, |s, p| each(s, p, true, channel_remove)),
-    cmd("channel.clone", "Clone channel", "", "", MANY, |s, p| each(s, p, true, channel_clone)),
+    cmd("channel.remove", "Delete channel", "", "Alt+Delete", MANY, |s, p| each(s, p, true, channel_remove)),
+    cmd("channel.clone", "Clone channel", "", "Alt+C", MANY, |s, p| each(s, p, true, channel_clone)),
     cmd("channel.move", "Move channel", "", "", "channel?, to", channel_move),
     cmd(
         "channel.set",
@@ -210,14 +215,14 @@ pub const CORE: &[Command] = &[
     // The app asks for a name after this one; the no-naming variant only selects.
     cmd("pattern.nextEmpty", "Find next empty", "Patterns/Find next empty", "F4", "", |s, p| pattern_empty(s, p, true)),
     cmd("pattern.nextEmptyNoName", "Find next empty (no naming)", "Patterns/Find next empty (no naming)", "Ctrl+F4", "", |s, p| pattern_empty(s, p, true)),
-    cmd("pattern.insert", "Insert one", "Patterns/Insert one", "", "pattern?", pattern_insert),
-    cmd("pattern.moveUp", "Move up", "Patterns/Move up", "", "pattern?", |s, p| pattern_move(s, p, true)),
-    cmd("pattern.moveDown", "Move down", "Patterns/Move down", "", "pattern?", |s, p| pattern_move(s, p, false)),
+    cmd("pattern.insert", "Insert one", "Patterns/Insert one", "Ctrl+Shift+Insert", "pattern?", pattern_insert),
+    cmd("pattern.moveUp", "Move up", "Patterns/Move up", "Ctrl+Shift+Up", "pattern?", |s, p| pattern_move(s, p, true)),
+    cmd("pattern.moveDown", "Move down", "Patterns/Move down", "Ctrl+Shift+Down", "pattern?", |s, p| pattern_move(s, p, false)),
     cmd("pattern.transpose", "Transpose", "", "", "pattern?, patterns?, semitones", pattern_transpose),
     cmd("pattern.randomColor", "Random color", "Patterns/Random color", "", "pattern?", pattern_random_color),
     cmd("pattern.splitByChannel", "Split by channel", "Patterns/Split by channel", "", "pattern?", pattern_split),
-    cmd("pattern.clone", "Clone", "Patterns/Clone", "Ctrl+B", "pattern?", pattern_clone),
-    cmd("pattern.remove", "Delete", "Patterns/Delete", "", "pattern?", pattern_remove),
+    cmd("pattern.clone", "Clone", "Patterns/Clone", "Ctrl+Shift+C", "pattern?", pattern_clone),
+    cmd("pattern.remove", "Delete", "Patterns/Delete", "Ctrl+Shift+Delete", "pattern?", pattern_remove),
     cmd("pattern.clear", "Clear", "Patterns/Clear", "", "pattern?", pattern_clear),
     cmd("pattern.set", "Rename and color", "", "F2", "pattern?, name?, color? (#rrggbb)", pattern_set),
     cmd("pattern.select", "Select pattern", "", "", "pattern | delta", pattern_select),
@@ -248,7 +253,7 @@ pub const CORE: &[Command] = &[
     )),
     cmd("note.removeMany", "Delete notes", "", "", "channel?, pattern?, indexes? (all when omitted)", note_remove_many),
     cmd("note.stacked", "Find stacked duplicates", "", "", "channel?, pattern?", note_stacked),
-    cmd("note.duplicate", "Duplicate notes", "", "Ctrl+D", "channel?, pattern?, indexes?, offset? (ticks; the notes' own span when omitted)", note_duplicate),
+    cmd("note.duplicate", "Duplicate notes", "", "", "channel?, pattern?, indexes?, offset? (ticks; the notes' own span when omitted)", note_duplicate),
     cmd("edit.copy", "Copy", "Edit/Copy", "Ctrl+C", "channel?, pattern?, indexes?", |s, p| copy_notes(s, p, false)),
     cmd("edit.cut", "Cut", "Edit/Cut", "Ctrl+X", "channel?, pattern?, indexes?", |s, p| copy_notes(s, p, true)),
     cmd("edit.paste", "Paste", "Edit/Paste", "Ctrl+V", "channel?, pattern?, start? (ticks; the copied position when omitted)", paste_notes),
@@ -789,6 +794,13 @@ fn channel_set(s: &mut Session, p: &Value) -> Result<Value> {
         }
         ch.insert = i;
     }
+    let (at, own) = (ch.insert, ch.color);
+    if p.get("insert").is_some() {
+        crate::colorlink::join(s.edit(), at, own);
+    }
+    if p.get("color").is_some() {
+        crate::colorlink::paint(s.edit(), at, own);
+    }
     Ok(Value::Null)
 }
 
@@ -1149,6 +1161,15 @@ fn playlist_track(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(link) = link {
         *insert = link;
     }
+    let (at, own) = (*insert, *color);
+    if let Some(at) = at {
+        if link.is_some() {
+            crate::colorlink::join(s.edit(), at, own);
+        }
+        if p.get("color").is_some() {
+            crate::colorlink::paint(s.edit(), at, own);
+        }
+    }
     // A mute set by hand ends a solo: the soloed track no longer plays through its group's mute.
     if p.get("muted").is_some() {
         for track in &mut s.edit().tracks {
@@ -1225,6 +1246,11 @@ fn mixer_set(s: &mut Session, p: &Value) -> Result<Value> {
         set_f32(p, "volume", &mut ins.volume, 0.0, 2.0);
         set_f32(p, "pan", &mut ins.pan, -1.0, 1.0);
         set_f32(p, "width", &mut ins.width, 0.0, 2.0);
+        let most = loopcraft_project::TRACK_EQ_DB;
+        for (key, band) in ["eq_low", "eq_mid", "eq_high"].into_iter().zip(&mut ins.eq) {
+            set_f32(p, key, band, -most, most);
+        }
+        set_f32(p, "delay_ms", &mut ins.delay_ms, 0.0, loopcraft_project::MAX_TRACK_DELAY_MS);
         if let Some(solo) = flag(p, "solo")? {
             ins.solo = solo;
         }
@@ -1233,6 +1259,10 @@ fn mixer_set(s: &mut Session, p: &Value) -> Result<Value> {
         }
         if let Some(swap) = flag(p, "swap")? {
             ins.swap = swap;
+        }
+        if p.get("color").is_some() {
+            let color = ins.color;
+            crate::colorlink::paint(s.edit(), i, color);
         }
     }
     Ok(Value::Null)

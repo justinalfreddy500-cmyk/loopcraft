@@ -604,11 +604,38 @@ pub struct AudioHost {
     interface: Interface,
     clock: Arc<SongClock>,
     worker: Option<Worker>,
+    /// The output and input devices, kept up to date by a thread of their own once asked for.
+    devices: std::sync::OnceLock<Arc<Mutex<[Vec<String>; 2]>>>,
     #[cfg(test)]
     test_open: Option<Arc<Attempt>>,
 }
 
+/// The output and input devices connected right now.
+fn connected() -> [Vec<String>; 2] {
+    let host = cpal::default_host();
+    [names(host.output_devices().ok()), names(host.input_devices().ok())]
+}
+
 impl AudioHost {
+    /// The device lists, at most a couple of seconds old: an interface plugged in shows up by
+    /// itself, and the interface thread never waits on the drivers after the first look.
+    fn device_lists(&self) -> [Vec<String>; 2] {
+        let shared = self.devices.get_or_init(|| {
+            let shared = Arc::new(Mutex::new(connected()));
+            let held = Arc::downgrade(&shared);
+            let _ = std::thread::Builder::new().name("audio-devices".into()).spawn(move || {
+                loop {
+                    std::thread::sleep(std::time::Duration::from_secs(2));
+                    let Some(shared) = held.upgrade() else { break };
+                    let now = connected();
+                    *shared.lock().unwrap_or_else(PoisonError::into_inner) = now;
+                }
+            });
+            shared
+        });
+        shared.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
     pub fn new(renderer: Arc<Mutex<Renderer>>, input: Arc<Mutex<String>>) -> Self {
         AudioHost {
             renderer,
@@ -616,6 +643,7 @@ impl AudioHost {
             interface: Interface::default(),
             clock: Arc::default(),
             worker: None,
+            devices: std::sync::OnceLock::new(),
             #[cfg(test)]
             test_open: None,
         }
@@ -653,11 +681,13 @@ impl AudioHost {
 
 impl AudioSettingsHost for AudioHost {
     fn outputs(&self) -> Vec<String> {
-        names(cpal::default_host().output_devices().ok())
+        let [outputs, _] = self.device_lists();
+        outputs
     }
 
     fn inputs(&self) -> Vec<String> {
-        names(cpal::default_host().input_devices().ok())
+        let [_, inputs] = self.device_lists();
+        inputs
     }
 
     fn start_apply(&mut self, prefs: &Prefs) -> Option<Result<String, String>> {

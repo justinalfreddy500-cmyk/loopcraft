@@ -89,6 +89,8 @@ pub(crate) struct Plan {
     sends: Vec<Vec<usize>>,
     /// The delay at each post-fader output, including the master at zero.
     output: Vec<usize>,
+    /// Per mixer track: the delay the user gave it. Meant to be heard, so nothing makes up for it.
+    offset: Vec<usize>,
 }
 
 impl Plan {
@@ -96,8 +98,13 @@ impl Plan {
     pub fn of(project: &Project, sr: f32, hosts: &Hosts) -> Plan {
         let most = (MAX_SECS * sr) as usize;
         let own: Vec<usize> = project.mixer.iter().map(|insert| insert.effects.iter().map(|slot| latency(slot, sr, hosts)).sum::<usize>().min(most)).collect();
+        let longest = loopcraft_project::MAX_TRACK_DELAY_MS;
+        let mut offset: Vec<usize> = project.mixer.iter().map(|insert| (insert.delay_ms.clamp(0.0, longest) * 0.001 * sr).round() as usize).collect();
+        if offset.iter().all(|frames| *frames == 0) {
+            offset.clear();
+        }
         if own.iter().all(|frames| *frames == 0) {
-            return Plan::default();
+            return Plan { offset, ..Plan::default() };
         }
         // Where the sound of track `i` goes: its sends as the renderer takes them, and the master.
         let goes = |i: usize| {
@@ -130,6 +137,7 @@ impl Plan {
             sends: (0..own.len()).map(sends).collect(),
             output: (0..own.len()).map(|i| out(&arrive, i)).collect(),
             direct: arrive,
+            offset,
         };
         let held = plan.direct.iter().chain(&plan.master).chain(plan.sends.iter().flatten()).fold(0usize, |sum, frames| sum.saturating_add(*frames));
         if held > MAX_HELD { Plan::default() } else { plan }
@@ -143,13 +151,14 @@ pub(crate) struct Pdc {
     pub master: Vec<Hold>,
     pub sends: Vec<Vec<Hold>>,
     pub output: Vec<usize>,
+    pub offset: Vec<Hold>,
 }
 
 impl Pdc {
     /// This allocates: it is made when a project is staged, never in a block.
     pub fn new(plan: &Plan) -> Self {
         let holds = |frames: &Vec<usize>| frames.iter().map(|frames| Hold::new(*frames)).collect();
-        Pdc { direct: holds(&plan.direct), master: holds(&plan.master), sends: plan.sends.iter().map(holds).collect(), output: plan.output.clone() }
+        Pdc { direct: holds(&plan.direct), master: holds(&plan.master), sends: plan.sends.iter().map(holds).collect(), output: plan.output.clone(), offset: holds(&plan.offset) }
     }
 
     /// The hold of track `from`'s send number `send`, if it delays.

@@ -644,6 +644,8 @@ pub struct Renderer {
     pub lead_in: LeadIn,
     /// How many bars a count-in ([`LeadIn::Count`]) clicks; 0 counts as 1.
     pub count_bars: u32,
+    /// A count-in of this many beats instead of whole bars (FL Studio's "3, 2, 1"); 0 counts bars.
+    pub count_beats: u32,
     /// The tick [`Renderer::stop`] goes back to outside a performance: 0 unless a start
     /// position is remembered.
     pub start: f64,
@@ -889,6 +891,7 @@ impl Renderer {
             clicks: Vec::with_capacity(MAX_CLICKS),
             lead_in: LeadIn::None,
             count_bars: 1,
+            count_beats: 0,
             start: 0.0,
             recording: false,
             recording_start: None,
@@ -1116,7 +1119,14 @@ impl Renderer {
         self.ended_tempo = None;
         self.lead = match self.lead_in {
             LeadIn::None => None,
-            LeadIn::Count => Some(f64::from(self.metre(self.pos).len) * f64::from(self.count_bars.max(1))),
+            LeadIn::Count => Some({
+                let metre = self.metre(self.pos);
+                if self.count_beats > 0 {
+                    f64::from(metre.beat.saturating_mul(self.count_beats))
+                } else {
+                    f64::from(metre.len) * f64::from(self.count_bars.max(1))
+                }
+            }),
             LeadIn::Input => Some(f64::INFINITY),
         };
     }
@@ -3069,6 +3079,7 @@ impl Renderer {
             let Some(ins) = mixer.get(index) else { return };
             let [l, r] = buf;
             unstaged += u32::from(fx.process_at(&ins.effects, l, r, key, impulses, hosts, sent, transports, self.sample_rate, tempo, song));
+            fx.equalize(ins.eq, l, r, self.sample_rate);
             // Before the pan, so pan still means the left and right of the screen.
             if ins.swap {
                 std::mem::swap(l, r);
@@ -3124,6 +3135,9 @@ impl Renderer {
             if let (Some(buf), Some(key), Some(fx), Some(peak)) = (bufs.get_mut(i), keys.get(i), self.fx.get_mut(i), self.peaks.get_mut(i)) {
                 strip(i, buf, key, fx, peak);
             }
+            if let (Some(hold), Some(buf)) = (self.pdc.offset.get_mut(i).and_then(Hold::on), bufs.get_mut(i)) {
+                hold.delay(buf);
+            }
             for (place, s) in sends(i) {
                 let Some(n) = waiting.get_mut(s.to).filter(|n| **n != ROUTED) else { continue };
                 let hold = self.pdc.send(i, place);
@@ -3151,6 +3165,9 @@ impl Renderer {
         // Nothing sends to the master's sidechain bus: its key is silence.
         if let (Some(key), Some(fx), Some(peak)) = (keys.first(), self.fx.get_mut(0), self.peaks.get_mut(0)) {
             strip(0, master, key, fx, peak);
+        }
+        if let Some(hold) = self.pdc.offset.first_mut().and_then(Hold::on) {
+            hold.delay(master);
         }
         // Grows only as the mixer does (as `peaks` does above).
         self.held.resize(self.peaks.len(), [0.0; 2]);

@@ -73,7 +73,7 @@ pub const COMMANDS: &[Command] = &[
          given alone, they make the curve custom)",
         velocity,
     ),
-    cmd("options.midi", "MIDI settings", "Options/MIDI settings", "", "", |s, _| open(s, Tab::Midi)),
+    cmd("options.midi", "MIDI settings", "Options/MIDI settings", "F10", "", |s, _| open(s, Tab::Midi)),
     cmd("options.audio", "Audio settings", "Options/Audio settings", "", "", |s, _| open(s, Tab::Audio)),
     cmd("options.general", "General settings", "Options/General settings", "", "", |s, _| open(s, Tab::General)),
     cmd("options.theme", "Theme settings", "Options/Theme settings", "", "theme? (charcoal|dark|light: also switches to it)", |s, p| {
@@ -1227,7 +1227,7 @@ pub(crate) mod tests {
 
         // The piano roll grid's keys are its own: the same combination there takes nothing elsewhere, and back.
         let out = bind(s, json!({"command": "pianoRoll.moveLeft", "shortcut": "Ctrl+N"})).unwrap();
-        assert_eq!((&out["unbound"], shortcut_of("file.new")), (&json!([]), "Ctrl+N".into()));
+        assert_eq!((&out["unbound"], shortcut_of("file.saveNewVersion")), (&json!([]), "Ctrl+N".into()));
         let out = bind(s, json!({"command": "pianoRoll.addNote", "shortcut": "Ctrl+N"})).unwrap();
         assert_eq!((&out["unbound"], shortcut_of("pianoRoll.moveLeft")), (&json!(["pianoRoll.moveLeft"]), String::new()));
         bind(s, json!({"command": "pianoRoll.addNote"})).unwrap();
@@ -1505,7 +1505,7 @@ pub(crate) mod tests {
 
         let out = s.execute("options.resetShortcuts", &json!({})).unwrap();
         assert_eq!((&out["shortcuts"], &out["script_shortcuts"]), (&json!({}), &json!({})));
-        assert_eq!((shortcut_of("edit.undo"), shortcut_of("file.open")), ("Ctrl+Z".into(), "Ctrl+O".into()));
+        assert_eq!((shortcut_of("edit.undo"), shortcut_of("file.open")), ("Ctrl+Alt+Z".into(), "Ctrl+O".into()));
         store(None);
         assert!(stored().shortcuts.is_empty(), "the reset is on disk too");
     }

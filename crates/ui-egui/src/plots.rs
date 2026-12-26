@@ -66,10 +66,11 @@ pub(crate) fn kept_peaks(ctx: &egui::Context, id: egui::Id, (name, revision): (&
 
 /// Paints `peaks` as a waveform across `rect`, a column a point from the left edge, or from the right edge back when
 /// `mirrored` (the samples as they play reversed), in the ink of the surface it is painted on. Columns outside the
-/// painter's clip are skipped.
-pub(crate) fn waveform_from(cx: &ContentPainterCx<'_>, rect: Rect, peaks: &[(f32, f32)], mirrored: bool) {
+/// painter's clip are skipped. `gain_db` is the level the sound plays at: the wave grows and shrinks with it.
+pub(crate) fn waveform_from(cx: &ContentPainterCx<'_>, rect: Rect, peaks: &[(f32, f32)], mirrored: bool, gain_db: f32) {
     let seen = cx.painter.clip_rect().x_range().expand(1.0);
-    let y = |v: f32| rect.center().y - v.clamp(-1.0, 1.0) * rect.height() / 2.0;
+    let scale = loopcraft_dsp::db_to_gain(gain_db);
+    let y = |v: f32| rect.center().y - (v * scale).clamp(-1.0, 1.0) * rect.height() / 2.0;
     let stroke = Stroke::new(cx.stroke_width(StrokeWidth::Thin), cx.ink());
     cx.painter.extend(peaks.iter().enumerate().filter_map(|(x, (lo, hi))| {
         let px = if mirrored { rect.right() - 1.0 - x as f32 } else { rect.left() + x as f32 };

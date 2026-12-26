@@ -67,7 +67,7 @@ pub const COMMANDS: &[Command] = &[
         "on? (toggles when omitted), fps? (24|25|30 frames a second, non-drop; switches it on)",
         timecode,
     ),
-    cmd("options.multilink", "Multilink to controllers", "Options/Multilink to controllers", "", ON, multilink),
+    cmd("options.multilink", "Multilink to controllers", "Options/Multilink to controllers", "Ctrl+J", ON, multilink),
     cmd("options.midiAutoAccept", "Auto accept detected controller", "", "", ON, |s, p| switch(s, p, |c| &mut c.switches.auto_accept)),
     cmd("view.remoteControl", "Remote control", "View/Remote control", "", OPEN, |s, p| {
         let was_open = s.view.remote_control;
@@ -77,7 +77,7 @@ pub const COMMANDS: &[Command] = &[
         }
         Ok(result)
     }),
-    cmd("view.touchController", "Touch controller", "View/Touch controller", "", OPEN, |s, p| toggle(s, p, |v| &mut v.touch_controller)),
+    cmd("view.touchController", "Touch controller", "View/Touch controller", "Alt+F7", OPEN, |s, p| toggle(s, p, |v| &mut v.touch_controller)),
     cmd(
         "controller.learn",
         "Link to controller",

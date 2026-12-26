@@ -162,7 +162,11 @@ fn split(s: &mut Session, p: &Value) -> Result<Value> {
     if !list.iter().any(|i| s.project.clips.get(*i).is_some_and(|c| c.start < at && at < c.end())) {
         return Err(Error::BadParam(format!("none of the clips lies across tick {at}: put the playhead inside one")));
     }
+    let soft = s.view.arrange.zero_cross;
     let clips = cut(s.edit(), &list, &[at]);
+    if soft {
+        crate::arrange::soften(s.edit(), &clips, &[at]);
+    }
     Ok(json!({"tick": at, "clips": clips}))
 }
 
@@ -173,7 +177,12 @@ fn parts(s: &mut Session, i: usize, mut cuts: Vec<Tick>) -> Result<Value> {
     if cuts.len() >= MAX_PARTS {
         return Err(Error::BadParam(format!("that would cut the clip into {} parts: {MAX_PARTS} is the most", cuts.len() + 1)));
     }
-    Ok(json!({"clips": cut(s.edit(), &[i], &cuts)}))
+    let soft = s.view.arrange.zero_cross;
+    let clips = cut(s.edit(), &[i], &cuts);
+    if soft {
+        crate::arrange::soften(s.edit(), &clips, &cuts);
+    }
+    Ok(json!({"clips": clips}))
 }
 
 /// Cuts an audio clip at the transients of its sample: each part starts on a hit.

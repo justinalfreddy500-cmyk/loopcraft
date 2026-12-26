@@ -760,9 +760,11 @@ fn keys(app: &mut LoopcraftApp, ui: &mut Ui, state: &State, index: usize) -> Ask
         ("pads", "To pads", "Make a Drum Pads channel with a pad for each stretch between the markers"),
         ("slicer", "To slicer", "Make a Slicer channel that starts a slice at each marker"),
     ];
-    let second: Vec<_> = PROCESSES.iter().copied().chain(extra).collect();
+    // The four channel tools have a row of their own.
+    let (level, channels) = PROCESSES.split_at(PROCESSES.len().saturating_sub(4));
+    let second: Vec<_> = level.iter().copied().chain(extra).collect();
     let mut asked = None;
-    for ops in [EDITS.to_vec(), second] {
+    for ops in [EDITS.to_vec(), second, channels.to_vec()] {
         // Each row's keys share the editor's width in equal cells.
         let pressed = Row::new()
             .sizing(Sizing::RoleWidthAtMost(LeastWidth::Points(EDITOR_WIDTH)))

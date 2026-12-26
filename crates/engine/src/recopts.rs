@@ -34,7 +34,7 @@ pub const COMMANDS: &[Command] = &[
         precount,
     ),
     cmd("options.startOnInput", "Start on input", "Options/Start on input", "Ctrl+I", ON, |s, p| option(s, p, |o| &mut o.start_on_input)),
-    cmd("options.blendNotes", "Blend recorded notes", "Options/Blend recorded notes", "", ON, |s, p| option(s, p, |o| &mut o.blend_notes)),
+    cmd("options.blendNotes", "Blend recorded notes", "Options/Blend recorded notes", "Ctrl+B", ON, |s, p| option(s, p, |o| &mut o.blend_notes)),
     cmd(
         "options.stepEdit",
         "Step edit",
@@ -417,6 +417,10 @@ fn arm(s: &mut Session, p: &Value) -> Result<Value> {
     let was = s.live.armed;
     let play = flag(p, "play")?.unwrap_or(true) && s.record.play_on_record;
     s.live.armed = flag(p, "on")?.unwrap_or(!was);
+    // Audio takes only land in the playlist: recording onto an armed track is recording the song.
+    if s.live.armed && !was && s.record_audio && s.view.arrange.armed.is_some() && !s.song_mode && !s.with_renderer(|r| r.playing) {
+        core(s, "transport.mode", &json!({"mode": "song"}))?;
+    }
     if s.live.armed && !was && play && !s.with_renderer(|r| r.playing) {
         // The renderer hears that Record is armed before it starts, so a count-in or a wait happens.
         s.sync();

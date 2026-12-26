@@ -61,7 +61,7 @@ pub const COMMANDS: &[Command] = &[
         lock_tracks(s, false)
     }),
     cmd("pattern.selectInPlaylist", "Select in playlist", "Patterns/Select in playlist", "", "pattern?", select_in_playlist),
-    cmd("pattern.showInBrowser", "Open in project browser", "Patterns/Open in project browser", "", "pattern?", show_in_browser),
+    cmd("pattern.showInBrowser", "Open in project browser", "Patterns/Open in project browser", "Ctrl+Shift+P", "pattern?", show_in_browser),
 ];
 
 /// Chord progressions to pick from, by scale degree.

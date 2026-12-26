@@ -408,7 +408,7 @@ fn transport(app: &mut LoopcraftApp, ui: &mut Ui, tall: bool) {
         .playing(app.transport.playing)
         .recording(app.recording)
         .editable(false)
-        .menus(&[TransportButton::Stop])
+        .menus(&[TransportButton::Stop, TransportButton::Record])
         .ids(&ids)
         .button_keys("transport");
     let out = with_env(
@@ -427,6 +427,34 @@ fn transport(app: &mut LoopcraftApp, ui: &mut Ui, tall: bool) {
         if toggle {
             app.exec("options.rememberStart", json!({}));
         }
+    }
+    // FL Studio's recording filter: what a take keeps, and how Record behaves.
+    if let Some((TransportButton::Record, opener)) = &out.menu {
+        let record = app.session.record;
+        let audio = app.session.record_audio;
+        let (mut run, mut ask) = (None, false);
+        Menu::context("Recording filter", opener).show(ui, |ui, _| {
+            for (key, words, on, command) in [
+                ("automation", "Automation", record.record_automation, "options.recordAutomation"),
+                ("audio", "Audio", audio, "options.recordAudio"),
+                ("playOnRecord", "Recording starts playback", record.play_on_record, "options.playOnRecord"),
+                ("disarmOnStop", "Disarm on stop", record.disarm_on_stop, "options.disarmOnStop"),
+            ] {
+                if MenuItem::new(words).check(on).automation_key(format!("transport.record.menu.{key}")).show(ui).ran {
+                    run = Some(command);
+                }
+            }
+            ask |= MenuItem::new("What would you like to record?…").automation_key("transport.record.menu.ask").show(ui).ran;
+        });
+        if let Some(command) = run {
+            app.exec(command, json!({}));
+        }
+        app.record_ask |= ask;
+    }
+    // Pressing Record asks what to record, until told not to.
+    if out.pressed == Some(TransportButton::Record) && !app.recording && !app.record_no_ask {
+        app.record_ask = true;
+        return;
     }
     let command = match out.pressed {
         // Any click on the switch toggles the mode.

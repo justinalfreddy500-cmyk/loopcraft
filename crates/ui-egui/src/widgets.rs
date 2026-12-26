@@ -151,11 +151,35 @@ pub const SWATCHES: [Rgb; 12] = [
     [150, 124, 104],
 ];
 
+/// One of the [`SWATCHES`] other than `current`, as FL Studio's "Random color" picks one.
+pub(crate) fn random_color(current: Rgb) -> String {
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
+    let at = (nanos / 100) as usize % SWATCHES.len();
+    let pick = SWATCHES.iter().copied().cycle().skip(at).find(|rgb| *rgb != current).unwrap_or(current);
+    srgba_of(pick).to_hex()
+}
+
 /// What a screen reader and a swatch's tooltip call each of the [`SWATCHES`], in their order.
 const SWATCH_NAMES: [&str; 12] = ["Red", "Orange", "Ochre", "Olive", "Green", "Teal", "Blue", "Indigo", "Violet", "Plum", "Slate", "Brown"];
 
 /// How many swatches stand in a row of the colour menu: the twelve make two rows of six.
 const SWATCHES_PER_ROW: usize = 6;
+
+/// How many hues the wider colour choice has, one column each.
+const HUES: usize = 12;
+
+/// Every hue in four shades, lightest row first.
+fn shades() -> Vec<Rgb> {
+    [(0.35, 1.0), (0.65, 0.95), (0.75, 0.7), (0.6, 0.45)]
+        .into_iter()
+        .flat_map(|(s, v)| {
+            (0..HUES).map(move |h| {
+                let [r, g, b, _] = egui::Color32::from(egui::ecolor::Hsva::new(h as f32 / HUES as f32, s, v, 1.0)).to_array();
+                [r, g, b]
+            })
+        })
+        .collect()
+}
 
 /// A colour of the project as the framework's colour.
 pub(crate) fn srgba_of(rgb: Rgb) -> Srgba {
@@ -181,6 +205,25 @@ pub fn color_menu(ui: &mut Ui, menu: &str, current: Rgb) -> Option<String> {
             picked = Some(srgba_of(*rgb).to_hex());
             Menu::close_after_pick(ui);
         }
+        // The wider choice, as FL Studio's colour selector has: every hue in four shades.
+        Divider::horizontal().show(ui);
+        let shades = shades();
+        let cells: Vec<(Label, Srgba)> = shades.iter().enumerate().map(|(n, rgb)| (Label::from(format!("Shade {}", n + 1)), srgba_of(*rgb))).collect();
+        let mut wider = srgba_of(current);
+        let palette = SwatchPalette::new("More colors", Bind::bound(&mut wider), &cells)
+            .per_row(HUES)
+            .selected_swatch(shades.iter().position(|rgb| *rgb == current));
+        let shown = palette.cell_keys(format!("{key}.more")).show(ui);
+        if let Some(rgb) = shown.picked_swatch.and_then(|at| shades.get(at)) {
+            picked = Some(srgba_of(*rgb).to_hex());
+            Menu::close_after_pick(ui);
+        }
+        if craft::ui::menu::MenuItem::new("Random color").automation_key(format!("{key}.random")).show(ui).ran {
+            // The moment of the click picks the shade, never the one already set.
+            let at = (ui.input(|i| i.time) * 1000.0) as usize % shades.len();
+            let rgb = if shades[at] == current { shades[(at + 1) % shades.len()] } else { shades[at] };
+            picked = Some(srgba_of(rgb).to_hex());
+        }
     });
     picked
 }
@@ -205,7 +248,7 @@ pub(crate) fn shown_apart(ui: &mut Ui, show: &mut dyn FnMut(&mut Ui)) {
 }
 
 /// The settings after Main. Append new choices to preserve automation IDs.
-const SNAPS: [Snap; 13] = [
+pub(crate) const SNAPS: [Snap; 13] = [
     Snap::Auto,
     Snap::Step,
     Snap::Beat,

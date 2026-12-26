@@ -1,3 +1,7 @@
+> **Versión modificada / Modified fork.** Esta es una copia personal de [storytold/loopcraft](https://github.com/storytold/loopcraft), cambiada con fines educativos (piano roll, mixer, playlist, grabación y ventanas de plugins más parecidos a otros DAW). No es la versión oficial del equipo ArtCraft. Puedes descargarla, cambiarla y compartirla bajo la licencia MIT o Apache 2.0; los logos de `docs/brand` son marcas de ArtCraft y no entran en esa licencia.
+>
+> Para compilarla: instala Rust y ejecuta `cargo build --release -p loopcraft`.
+
 <p align="center">
   <a href="https://getartcraft.com/">
     <picture>

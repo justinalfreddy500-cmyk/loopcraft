@@ -339,6 +339,8 @@ enum Act {
     /// A row-menu item of channel `channel`: the channel is selected first, and a state file is picked before the
     /// command runs.
     Menu { channel: usize, command: &'static str, params: Value },
+    /// Picks a sound file in the host's dialog for the sampler of channel channel.
+    LoadSample(usize),
     /// The graph editor edits this.
     Graph(Graph),
 }
@@ -359,6 +361,10 @@ fn apply(app: &mut LoopcraftApp, ui: &Ui, acts: Vec<Act>) {
                 app.open_plugin(PluginTarget::Channel(id));
             }
             Act::Ask { title, text, command, params } => app.ask(title, &text, command, params),
+            Act::LoadSample(channel) => {
+                app.exec("channel.select", json!({"channel": channel}));
+                app.pick(FileDialog::ImportAudio, Then::Run("channel.sample", json!({"channel": channel}), false));
+            }
             Act::Menu { channel, command, params } => {
                 app.exec("channel.select", json!({"channel": channel}));
                 // The state files are picked in the host's dialog; the answer runs the command with its `path`.
@@ -421,6 +427,11 @@ fn header_tools(app: &mut LoopcraftApp, ui: &mut Ui) {
         "Channel group: the channels the rack shows".to_string()
     };
     let entries: Vec<Entry<usize>> = options.iter().enumerate().map(|(n, label)| Entry::new(n, label.clone()).key(n.to_string())).collect();
+    // As FL Studio's rack starts: the options menu and undo, then the group filter.
+    options_menu(app, ui, &project);
+    if IconButton::new(craft::ui::primitives::IconSpec::svg(Icon::Undo.id())).label("Undo").automation_key("rack.undo").tooltip("Undo the last change").show(ui).clicked() {
+        app.exec("edit.undo", json!({}));
+    }
     // Leave room for Swing beside the group name even in a narrow rack header.
     let filter = Select::new("Channel group", Bind::given(current), &entries).sizing(Sizing::Content).automation_key("rack.filter").tooltip(hint).show(ui);
     // Only a committed pick filters: the rows the keys pass through in the open list are proposals, and Escape puts
@@ -482,7 +493,71 @@ fn header_tools(app: &mut LoopcraftApp, ui: &mut Ui) {
         .tooltip("Graph editor: velocity, pan, pitch and shift of the selected channel's steps")
         .automation_key("rack.graph")
         .show(ui);
+    // FL Studio's second button there: the selected channel's notes on a keyboard.
+    if Button::new("Keys").tight().automation_key("rack.keyboard").tooltip("Keyboard editor: the selected channel in the piano roll").show(ui).clicked() {
+        app.exec("view.pianoRoll", json!({"open": true}));
+    }
     apply(app, ui, acts);
+}
+
+/// The ▸ menu at the start of the rack's header: what FL Studio's channel rack menu does with the
+/// selected channels, or with the focused one when none is selected.
+fn options_menu(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project) {
+    let button = IconButton::new(craft::ui::primitives::IconSpec::svg(Icon::Right.id())).label("Channel rack options").automation_key("rack.options").tooltip("Channel rack options").show(ui);
+    let mut targets = steps::selection(&app.session);
+    if targets.is_empty() {
+        targets = vec![app.session.channel];
+    }
+    let picked = Menu::new("Channel rack options")
+        .opened_by(&button.response, craft::ui::contract::Trigger::Click)
+        .show(ui, |ui, _| {
+            let mut picked: Vec<(&'static str, Value)> = Vec::new();
+            let item = |ui: &mut Ui, key: &str, label: &str| MenuItem::new(craft::keymap::mnemonic::literal(label)).automation_key(format!("rack.options.{key}")).show(ui).ran;
+            Menu::submenu_row_keyed(ui, "Add one", "rack.options.add", true, None, |ui, _| {
+                for kind in loopcraft_engine::workspace::visible_kinds().into_iter().filter(|kind| kind.is_generator()) {
+                    if item(ui, kind.id(), &crate::workspace::kind_label(kind)) {
+                        picked.push(("channel.add", json!({"kind": kind.id()})));
+                    }
+                }
+            });
+            Divider::horizontal().show(ui);
+            for (key, label, command) in [
+                ("clone", "Clone selected", "channel.clone"),
+                ("delete", "Delete selected", "channel.remove"),
+                ("up", "Move selected up", "channel.moveUp"),
+                ("down", "Move selected down", "channel.moveDown"),
+                ("free", "Assign selected to free mixer track(s)", "channel.routeToFree"),
+            ] {
+                if item(ui, key, label) {
+                    picked.push((command, json!({"channels": targets})));
+                }
+            }
+            Divider::horizontal().show(ui);
+            Menu::submenu_row_keyed(ui, "Sort by", "rack.options.sort", true, None, |ui, _| {
+                for (key, label, by) in [("name", "Name", "name"), ("insert", "Track number", "insert")] {
+                    if item(ui, key, label) {
+                        picked.push(("channel.sort", json!({"by": by})));
+                    }
+                }
+            });
+            for (key, label, muted) in [("mute", "Mute selected", true), ("unmute", "Unmute selected", false)] {
+                if item(ui, key, label) {
+                    picked.extend(targets.iter().map(|&i| ("channel.set", json!({"channel": i, "muted": muted}))));
+                }
+            }
+            if item(ui, "color", "Color selected: random") {
+                picked.extend(targets.iter().filter_map(|&i| {
+                    let channel = project.channels.get(i)?;
+                    Some(("channel.set", json!({"channel": i, "color": widgets::random_color(channel.color)})))
+                }));
+            }
+            picked
+        })
+        .inner
+        .unwrap_or_default();
+    for (command, params) in picked {
+        app.exec(command, params);
+    }
 }
 
 /// What the rack shows this pass. The controls read the session, then `apply` performs their edits.
@@ -507,6 +582,8 @@ struct RackView<'a> {
     beats: BeatGroups,
     graph: bool,
     kind: Graph,
+    /// What a row menu's "Microphone input" offers.
+    inputs: crate::settings::InputChoices,
 }
 
 /// Size every routing field for the same range. A track change must not shift the steps.
@@ -567,6 +644,7 @@ impl<'a> RackView<'a> {
             graph,
             kind,
             project,
+            inputs: Default::default(),
         }
     }
 
@@ -695,7 +773,9 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui, lights: &[u32]) {
             // Keep one line below the tab. A long user-defined group can scroll sideways.
             built_apart(|| Row::new().fill_width().gap(Gap::Tight).scroll(Scroll::horizontal()).center_line()).show(ui, |ui, _| show_tools(app, ui));
         }
-        let view = RackView::of(&app.session, ui, lights, app.rack_graph, app.rack_graph_kind);
+        let inputs = crate::settings::input_choices(app);
+        let mut view = RackView::of(&app.session, ui, lights, app.rack_graph, app.rack_graph_kind);
+        view.inputs = inputs;
         // The rows scroll both ways (a long row of steps is reached sideways, and steps out of sight are not described);
         // the footer stays at the panel's foot, in reach however short the window.
         let rows = Stack::new().fill().pad(ROW_INSET).pad_edges(PadEdges::Block).scroll(Scroll::both()).show(ui, |ui, _| {
@@ -1085,6 +1165,7 @@ fn channel_button(ui: &mut Ui, view: &RackView<'_>, i: usize, ch: &Channel) -> V
     match picked.inner.flatten() {
         Some(RowPick::Run(command, params)) => acts.push(Act::Menu { channel: i, command, params }),
         Some(RowPick::Rack(command, params)) => acts.push(Act::Run(command, params)),
+        Some(RowPick::LoadSample) => acts.push(Act::LoadSample(i)),
         Some(RowPick::Rename) => acts.push(Act::Ask { title: "Rename channel", text: ch.name.clone(), command: "channel.set", params: json!({"channel": i}) }),
         Some(RowPick::NewGroup) => {
             acts.push(Act::Ask { title: "New channel group", text: String::new(), command: "channel.group", params: json!({"channels": view.targets(i)}) })
@@ -1102,6 +1183,7 @@ enum RowPick {
     Rack(&'static str, Value),
     Rename,
     NewGroup,
+    LoadSample,
 }
 
 /// Each port offers all MIDI channels or one of the sixteen. Keep a saved assignment
@@ -1155,6 +1237,12 @@ fn row_menu(ui: &mut Ui, view: &RackView<'_>, i: usize, ch: &Channel, menu: &str
     if let Some(color) = widgets::color_menu(ui, menu, ch.color) {
         picked = Some(RowPick::Run("channel.set", json!({"channels": targets, "color": color})));
     }
+    if item(ui, "randomColor", "Random color") {
+        picked = Some(RowPick::Run("channel.set", json!({"channels": targets, "color": widgets::random_color(ch.color)})));
+    }
+    if ch.plugin.kind == PluginKind::Sampler && item(ui, "loadSample", "Load sample\u{2026}") {
+        picked = Some(RowPick::LoadSample);
+    }
     let mut moved = None;
     Menu::submenu_row_keyed(ui, "Move to group", format!("{menu}.group"), true, None, |ui, _| {
         for (n, group) in ["Unsorted"].into_iter().chain(view.groups.iter().map(String::as_str)).enumerate() {
@@ -1177,6 +1265,7 @@ fn row_menu(ui: &mut Ui, view: &RackView<'_>, i: usize, ch: &Channel, menu: &str
         ("", "", json!(null)),
         ("Fill each 2 steps", "channel.fillSteps", json!({"channel": i, "every": 2})),
         ("Fill each 4 steps", "channel.fillSteps", json!({"channel": i, "every": 4})),
+        ("Fill each 8 steps", "channel.fillSteps", json!({"channel": i, "every": 8})),
         ("Rotate left", "step.rotate", json!({"channel": i, "by": -1})),
         ("Rotate right", "step.rotate", json!({"channel": i, "by": 1})),
         ("Randomize", "step.randomize", json!({"channel": i, "density": 0.4})),

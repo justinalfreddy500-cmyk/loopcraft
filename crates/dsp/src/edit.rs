@@ -91,6 +91,12 @@ pub enum Edit {
     /// Draws a smooth curve across the range (at most [`MAX_REPAIR`] frames) from the audio on
     /// either side of it: what a click leaves when it is taken out.
     Repair,
+    /// Turns the range upside down: its polarity reversed.
+    ReversePolarity,
+    /// Swaps the first two channels over the range.
+    SwapChannels,
+    /// The whole file as one channel: the first (0) or second (1) of it.
+    OneChannel(usize),
 }
 
 impl Edit {
@@ -101,7 +107,7 @@ impl Edit {
 
     /// Whether the edit works on the whole file, whatever range it is given.
     pub fn whole_file(self) -> bool {
-        matches!(self, Edit::Mono | Edit::Resample(_) | Edit::TrimSilence(_))
+        matches!(self, Edit::Mono | Edit::OneChannel(_) | Edit::Resample(_) | Edit::TrimSilence(_))
     }
 
     /// Whether an empty range is enough: the place where it starts.
@@ -293,6 +299,19 @@ pub fn apply(buf: &AudioBuffer, edit: Edit, from: usize, to: usize) -> AudioBuff
                 channels: vec![(0..frames).map(|i| buf.channels.iter().filter_map(|c| c.get(i)).sum::<f32>() / count).collect()],
             }
         }
+        Edit::OneChannel(n) => AudioBuffer {
+            sample_rate: buf.sample_rate,
+            channels: vec![buf.channels.get(n).or_else(|| buf.channels.first()).cloned().unwrap_or_default()],
+        },
+        Edit::SwapChannels => {
+            let mut out = buf.clone();
+            if let [left, right, ..] = out.channels.as_mut_slice() {
+                if let (Some(l), Some(r)) = (left.get_mut(from..to), right.get_mut(from..to)) {
+                    l.swap_with_slice(r);
+                }
+            }
+            out
+        }
         Edit::Resample(rate) => crate::resample(buf, rate.clamp(RATES.0, RATES.1)),
         Edit::TrimSilence(db) => {
             let (first, last) = audible(buf, db);
@@ -350,6 +369,7 @@ fn shape(span: &mut [f32], edit: Edit, peak: f32) {
     match edit {
         Edit::Silence => span.fill(0.0),
         Edit::Reverse => span.reverse(),
+        Edit::ReversePolarity => span.iter_mut().for_each(|s| *s = -*s),
         Edit::Gain(db) => scale(span, db_to_gain(db)),
         Edit::Normalize(db) if peak > 0.0 => scale(span, db_to_gain(db.min(0.0)) / peak),
         Edit::FadeIn(curve) => span.iter_mut().enumerate().for_each(|(i, s)| *s *= curve.gain(i as f32 / last)),
@@ -379,7 +399,9 @@ fn shape(span: &mut [f32], edit: Edit, peak: f32) {
         | Edit::Gate(_)
         | Edit::Resample(_)
         | Edit::TrimSilence(_)
-        | Edit::Repair => {}
+        | Edit::Repair
+        | Edit::SwapChannels
+        | Edit::OneChannel(_) => {}
     }
 }
 
@@ -406,6 +428,19 @@ mod tests {
         assert_eq!(apply(&buf, Edit::Trim, 500, 80).frames(), 20);
         assert_eq!(apply(&buf, Edit::Delete, 40, 40), buf);
         assert!(Edit::Trim.changes_length() && Edit::Delete.changes_length() && !Edit::Reverse.changes_length());
+    }
+
+    #[test]
+    fn polarity_swap_and_one_channel_do_what_they_say() {
+        let buf = stereo(100);
+        let turned = apply(&buf, Edit::ReversePolarity, 10, 60);
+        assert!((0..100).all(|i| turned.channels[0][i] == if (10..60).contains(&i) { -buf.channels[0][i] } else { buf.channels[0][i] }));
+        let swapped = apply(&buf, Edit::SwapChannels, 10, 60);
+        assert_eq!((&swapped.channels[0][10..60], &swapped.channels[1][10..60]), (&buf.channels[1][10..60], &buf.channels[0][10..60]));
+        assert_eq!(apply(&swapped, Edit::SwapChannels, 10, 60), buf);
+        for side in 0..2 {
+            assert_eq!(apply(&buf, Edit::OneChannel(side), 0, 0).channels, vec![buf.channels[side].clone()]);
+        }
     }
 
     #[test]

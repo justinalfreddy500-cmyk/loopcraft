@@ -1360,3 +1360,23 @@ fn a_controller_switches_another_on_a_block_late_whatever_their_order() {
     }
     assert_eq!(fingerprint(&after), fingerprint(&before), "the order of the two in the mixer is no matter");
 }
+
+#[test]
+fn a_tracks_own_delay_is_heard_and_its_equalizer_changes_the_level() {
+    let (plain, bank) = clicks();
+    let first = |out: &AudioBuffer| out.channels[0].iter().position(|s| s.abs() > 0.05).unwrap();
+    let mut late = plain.clone();
+    (late.mixer[1].delay_ms, late.mixer[2].delay_ms) = (10.0, 10.0);
+    // Both tracks 10 ms late: the click lands 441 frames later, and nothing makes up for it.
+    assert_eq!(first(&offline(&late, &bank)), first(&offline(&plain, &bank)) + 441);
+    assert_eq!(latency(&late), 0);
+    let mut master = plain.clone();
+    master.mixer[0].delay_ms = 10.0;
+    assert_eq!(first(&offline(&master, &bank)), first(&offline(&plain, &bank)) + 441);
+
+    let mut cut = plain.clone();
+    (cut.mixer[1].eq, cut.mixer[2].eq) = ([-18.0; 3], [-18.0; 3]);
+    let energy = |out: &AudioBuffer| out.channels[0].iter().map(|s| s * s).sum::<f32>();
+    let (flat, quiet) = (energy(&offline(&plain, &bank)), energy(&offline(&cut, &bank)));
+    assert!(quiet < flat * 0.1, "{quiet} of {flat}");
+}

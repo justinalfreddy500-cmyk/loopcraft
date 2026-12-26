@@ -83,6 +83,18 @@ impl PluginHost for Plugins {
         self.editors.retain(|&opened| opened != handle);
     }
 
+    fn set_editor_window(&mut self, handle: u64, title: &str, detached: bool) {
+        loopcraft_plugins::set_editor_window(handle, title, detached);
+    }
+
+    fn show_editor_menu(&mut self, handle: u64, menu: Vec<loopcraft_ui_egui::MenuEntry>) {
+        loopcraft_plugins::show_editor_menu(handle, menu);
+    }
+
+    fn take_editor_picks(&mut self) -> Vec<(u64, u32)> {
+        loopcraft_plugins::take_editor_picks()
+    }
+
     fn stopped(&self, handle: u64) -> Option<String> {
         loopcraft_plugins::stopped(handle)
     }

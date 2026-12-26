@@ -47,11 +47,11 @@ fn first_favorites(app: &mut LoopcraftApp) {
     app.exec("options.set", json!({"favorite_installed": listed, "favorite_plugins": kinds}));
 }
 
-struct Entry {
-    name: String,
+pub(crate) struct Entry {
+    pub(crate) name: String,
     command: &'static str,
-    params: Value,
-    favorite: bool,
+    pub(crate) params: Value,
+    pub(crate) favorite: bool,
     /// What `options.plugins` takes to say which plugin this is.
     which: Value,
 }
@@ -63,7 +63,7 @@ enum Row {
 
 /// Every entry under its category, in the categories' order: the built-in kinds and the installed
 /// plugins.
-fn entries(insert: Option<usize>) -> Vec<(&'static str, Vec<Entry>)> {
+pub(crate) fn entries(insert: Option<usize>) -> Vec<(&'static str, Vec<Entry>)> {
     let instruments = insert.is_none();
     let mut out: BTreeMap<usize, (&'static str, Vec<Entry>)> = BTreeMap::new();
     let mut add = |category: &'static str, entry| out.entry(categories::place(category)).or_insert_with(|| (category, Vec::new())).1.push(entry);

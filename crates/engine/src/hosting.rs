@@ -29,6 +29,10 @@ pub const COMMANDS: &[Command] = &[
         "path (a folder to look through for installed plugins; they are looked for again once it is added)",
         add_folder,
     ),
+    cmd("plugin.state", "Installed plugin's state", "", "", "channel? — or — insert?, slot (an effect)", state),
+    cmd("plugin.setState", "Set installed plugin's state", "", "", "channel? — or — insert?, slot; state (as plugin.state answers)", set_state),
+    cmd("plugin.replace", "Replace plugin", "", "", "channel? — or — insert?, slot; kind (a built-in one) or plugin (as plugin.addInstalled takes)", replace),
+    cmd("plugin.savePreset", "Save installed plugin's preset", "", "", "channel? — or — insert?, slot; name", save_preset),
     cmd("plugin.installed", "Installed plugins", "", "", "", installed),
     cmd("plugin.rescan", "Look for installed plugins", "", "", "", rescan),
     cmd(
@@ -278,6 +282,102 @@ fn add_installed(s: &mut Session, p: &Value) -> Result<Value> {
     }
     effects.push(EffectSlot { plugin, ..EffectSlot::default() });
     Ok(json!({"insert": insert, "slot": effects.len() - 1, "uid": uid}))
+}
+
+/// The plugin `p` names: an effect's by `insert` and `slot`, else a channel's instrument.
+fn addressed<'a>(s: &'a Session, p: &Value) -> Result<&'a Plugin> {
+    if p.get("slot").is_some() {
+        let (insert, slot) = (index(p, "insert", s.insert)?, index(p, "slot", 0)?);
+        let track = s.project.mixer.get(insert).ok_or_else(|| missing("mixer track", insert))?;
+        return Ok(&track.effects.get(slot).ok_or_else(|| missing("effect slot", slot))?.plugin);
+    }
+    let channel = index(p, "channel", s.channel)?;
+    Ok(&s.project.channels.get(channel).ok_or_else(|| missing("channel", channel))?.plugin)
+}
+
+fn put(s: &mut Session, p: &Value, plugin: Plugin) -> Result<()> {
+    if p.get("slot").is_some() {
+        let (insert, slot) = (index(p, "insert", s.insert)?, index(p, "slot", 0)?);
+        let effect = insert_mut(s, p)?.effects.get_mut(slot).ok_or_else(|| missing("effect slot", insert))?;
+        effect.plugin = plugin;
+    } else {
+        let channel = index(p, "channel", s.channel)?;
+        s.edit().channels.get_mut(channel).ok_or_else(|| missing("channel", channel))?.plugin = plugin;
+    }
+    Ok(())
+}
+
+fn state(s: &mut Session, p: &Value) -> Result<Value> {
+    store_states(s);
+    let hosted = addressed(s, p)?.hosted.as_deref().ok_or_else(|| Error::BadParam("that is no installed plugin".into()))?;
+    Ok(json!({"state": hosted.state, "name": hosted.name}))
+}
+
+/// A fresh copy of the plugin takes over, loaded with the state given.
+fn set_state(s: &mut Session, p: &Value) -> Result<Value> {
+    let state = crate::commands::text(p, "state").ok_or_else(|| Error::BadParam("'state' is required".into()))?.to_string();
+    let mut plugin = addressed(s, p)?.clone();
+    let uid = s.project.fresh_uid();
+    let hosted = plugin.hosted.as_deref_mut().ok_or_else(|| Error::BadParam("that is no installed plugin".into()))?;
+    hosted.state = state;
+    hosted.uid = uid;
+    put(s, p, plugin)?;
+    Ok(json!({"uid": uid}))
+}
+
+fn replace(s: &mut Session, p: &Value) -> Result<Value> {
+    let effect = p.get("slot").is_some();
+    let installed = match p.get("plugin") {
+        Some(_) => Some(found(p)?),
+        None => None,
+    };
+    let kind = match &installed {
+        Some(f) if f.instrument == effect => return Err(Error::BadParam(format!("{} cannot go there", f.name))),
+        Some(_) => None,
+        None => Some(crate::commands::plugin_kind(p, !effect)?),
+    };
+    addressed(s, p)?;
+    if effect {
+        // What an automation clip or a controller held of the old effect goes with it.
+        let (insert, slot) = (index(p, "insert", s.insert)?, index(p, "slot", 0)?);
+        let through = kind.map_or("reverb", |k| k.id());
+        crate::bounce::sub(s, "mixer.replaceEffect", &json!({"insert": insert, "slot": slot, "kind": through}))?;
+    }
+    let mut uid = 0;
+    let plugin = match installed {
+        Some(f) => {
+            uid = s.project.fresh_uid();
+            let hosted = Hosted { format: f.format, path: f.path, id: f.id, name: f.name, vendor: f.vendor, state: String::new(), uid };
+            Plugin::of_hosted(hosted, f.instrument)
+        }
+        None => Plugin::new(kind.ok_or_else(|| Error::BadParam("'kind' or 'plugin' is required".into()))?),
+    };
+    put(s, p, plugin)?;
+    Ok(json!({"uid": uid}))
+}
+
+/// Where the presets of the installed plugin `name` are kept.
+pub fn preset_folder(name: &str) -> Option<std::path::PathBuf> {
+    crate::autosave::data_dir().map(|dir| dir.join("presets").join("installed").join(file_name(name)))
+}
+
+/// `name` as a file name: letters, digits, spaces and a few marks only.
+fn file_name(name: &str) -> String {
+    let kept: String = name.chars().map(|c| if c.is_alphanumeric() || " -_()+".contains(c) { c } else { '_' }).take(64).collect();
+    kept.trim().to_string()
+}
+
+fn save_preset(s: &mut Session, p: &Value) -> Result<Value> {
+    let name = file_name(crate::commands::text(p, "name").unwrap_or_default());
+    if name.is_empty() {
+        return Err(Error::BadParam("the preset needs a name".into()));
+    }
+    let now = state(s, p)?;
+    let plugin = now["name"].as_str().unwrap_or_default();
+    let folder = preset_folder(plugin).ok_or_else(|| Error::Io("no user data folder to keep presets in".into()))?;
+    std::fs::create_dir_all(&folder).map_err(|e| Error::Io(e.to_string()))?;
+    std::fs::write(folder.join(format!("{name}.lcstate")), now["state"].as_str().unwrap_or_default()).map_err(|e| Error::Io(e.to_string()))?;
+    Ok(json!({"name": name}))
 }
 
 /// Writes the state each loaded copy has now into the project, so that what is written to disk

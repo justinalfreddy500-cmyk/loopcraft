@@ -832,7 +832,6 @@ pub(crate) struct Editor {
 /// Its fields are let go in the order they are declared: the processor before the component it
 /// is part of, as VST3 wants.
 pub struct Instance {
-    module: Arc<Module>,
     processor: ComPtr<IAudioProcessor>,
     /// Its edit controller: a class of its own, or the component itself.
     controller: Option<ComPtr<IEditController>>,
@@ -856,6 +855,8 @@ pub struct Instance {
     /// each had then.
     params: Vec<Param>,
     values: Vec<ParamValue>,
+    /// Last: the file's code is unloaded only after every object of it above has been released.
+    module: Arc<Module>,
 }
 
 /// The most parameters read of one plugin.

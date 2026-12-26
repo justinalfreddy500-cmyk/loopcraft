@@ -90,7 +90,7 @@ fn follow(then: &Project, now: &Project, target: PluginTarget) -> Option<PluginT
 
 /// Where `target`'s plugin is in `project`, and the plugin; `None` when it is gone. The one
 /// resolution of an open editor: its body, its title and the follow step go by it.
-fn located(project: &Project, target: PluginTarget) -> Option<(Place, &Plugin)> {
+pub(crate) fn located(project: &Project, target: PluginTarget) -> Option<(Place, &Plugin)> {
     match target {
         PluginTarget::Channel(id) => project.channels.iter().enumerate().find(|(_, c)| c.id == id).map(|(i, c)| (Place::Channel(i), &c.plugin)),
         PluginTarget::Effect(i, s) => project.mixer.get(i).and_then(|track| track.effects.get(s)).map(|fx| (Place::Effect(i, s), &fx.plugin)),
@@ -131,92 +131,29 @@ pub(crate) fn follow_windows(app: &mut LoopcraftApp) {
     app.plugin_detached.retain(|target| open.contains(target));
 }
 
-/// The window's own menu, as FL Studio's: replace, delete, save the preset, keep and flip a spare
-/// state, and Detached. `true` when the plugin changed and the body has to wait for the next pass.
-fn window_menu(app: &mut LoopcraftApp, ui: &mut Ui, target: PluginTarget, place: Place, plugin: &Plugin, tag: &str) -> bool {
-    let detached = app.plugin_detached.contains(&target);
-    let (mut flip_window, mut store, mut flip, mut save, mut delete, mut replace) = (false, false, false, false, false, None);
-    Row::new().align(RowAlign::Center).show(ui, |ui, _| {
-        let opener = Button::new("Options")
-            .trailing_icon(Icon::Down.id())
-            .popup(PopupKind::Menu)
-            .automation_key(format!("{tag}.options"))
-            .tooltip("Replace, delete, presets, spare state and Detached")
-            .show(ui);
-        let menu = format!("{tag}.options.menu");
-        let _ = Menu::new("Options").automation_key(menu.clone()).opened_by(&opener.response, Trigger::Click).show(ui, |ui, _| {
-            if matches!(place, Place::Effect(..)) {
-                let _ = Menu::submenu_row_keyed(ui, "Replace with", format!("{menu}.replace"), true, None, |ui, _| {
-                    for kind in mixer::effect_kinds().filter(|kind| *kind != plugin.kind) {
-                        let label = crate::workspace::kind_label(kind).into_owned();
-                        if MenuItem::new(label).automation_key(format!("{menu}.replace.{}", kind.id())).show(ui).ran {
-                            replace = Some(kind);
-                        }
-                    }
-                });
-            }
-            delete |= MenuItem::new("Delete").automation_key(format!("{menu}.delete")).show(ui).ran;
-            Divider::horizontal().show(ui);
-            save |= MenuItem::new("Save preset as…").automation_key(format!("{menu}.save")).show(ui).ran;
-            if plugin.hosted.is_none() {
-                store |= MenuItem::new("Store in spare state").automation_key(format!("{menu}.store")).show(ui).ran;
-                if app.plugin_spare.contains_key(&target) {
-                    flip |= MenuItem::new("Flip with spare state").automation_key(format!("{menu}.flip")).show(ui).ran;
-                }
-            }
-        });
-        let (label, hint) = if detached {
-            ("Attach", "Put this window back inside LoopCraft")
-        } else {
-            ("Detach", "Give this window a window of its own, which can go to another screen")
-        };
-        flip_window |= Button::new(label).automation_key(format!("{tag}.detach")).tooltip(hint).show(ui).clicked();
+/// The window's own menu, as FL Studio's: the arrow in its corner ([`crate::plugin_window`] lists
+/// what is in it, for installed plugins' windows too). `true` when the plugin changed and the body
+/// has to wait for the next pass.
+fn window_menu(app: &mut LoopcraftApp, ui: &mut Ui, target: PluginTarget, tag: &str) -> bool {
+    let mut ran = None;
+    let opener = IconButton::new(Icon::Down.id()).label("Options").tooltip("Replace, delete, presets, spare state, parameters and Detached").automation_key(format!("{tag}.options")).show(ui);
+    let menu = format!("{tag}.options.menu");
+    let _ = Menu::new("Options").automation_key(menu.clone()).opened_by(&opener.response, Trigger::Click).show(ui, |ui, _| {
+        let (entries, acts) = crate::plugin_window::menu_for(app, target);
+        crate::plugin_window::rows(ui, &menu, &entries, &mut ran);
+        ran = ran.and_then(|id| acts.get(id.checked_sub(1)? as usize).map(|_| id));
     });
-    if flip_window {
-        if detached {
-            app.plugin_detached.retain(|open| *open != target);
-        } else {
-            app.plugin_detached.push(target);
-        }
-        ui.ctx().request_repaint();
-        return true;
+    let Some(id) = ran else { return false };
+    let (_, mut acts) = crate::plugin_window::menu_for(app, target);
+    let at = id as usize - 1;
+    if at >= acts.len() {
+        return false;
     }
-    if store {
-        app.plugin_spare.insert(target, plugin.params.clone());
-    }
-    if save {
-        app.ask("Save preset", "", "preset.save", param_command(place).1);
-    }
-    if flip && let Some(spare) = app.plugin_spare.insert(target, plugin.params.clone()) {
-        let (command, here) = param_command(place);
-        for (desc, value) in plugin.kind.params().iter().zip(spare) {
-            let mut params = here.clone();
-            params["param"] = json!(desc.id);
-            params["value"] = json!(value);
-            params["drag"] = json!("spare");
-            app.exec(command, params);
-        }
-        return true;
-    }
-    if let (Some(kind), Place::Effect(insert, slot)) = (replace, place) {
-        app.exec("mixer.replaceEffect", json!({"insert": insert, "slot": slot, "kind": kind.id()}));
-        follow_windows(app);
-        if detached {
-            app.plugin_detached.push(target);
-        }
-        app.open_plugin(target);
-        return true;
-    }
-    if delete {
-        match place {
-            Place::Channel(channel) => app.exec("channel.remove", json!({"channel": channel})),
-            Place::Effect(insert, slot) => app.exec("mixer.removeEffect", json!({"insert": insert, "slot": slot})),
-        };
-        return true;
-    }
-    false
+    let act = acts.swap_remove(at);
+    crate::plugin_window::run(app, target, act);
+    ui.ctx().request_repaint();
+    true
 }
-
 /// The title of the plugin's window: `"{name} ({kind})"` for a channel's instrument and
 /// `"{kind} ({mixer track})"` for an effect; `None` when the target is gone.
 pub(crate) fn title(app: &LoopcraftApp, target: PluginTarget) -> Option<String> {
@@ -237,7 +174,7 @@ pub(crate) fn editor_body(app: &mut LoopcraftApp, ui: &mut Ui, target: PluginTar
     // with it or closes it.
     let Some((place, plugin)) = located(&project, target) else { return };
     let tag = format!("plugin.{place:?}");
-    if window_menu(app, ui, target, place, plugin, &tag) {
+    if window_menu(app, ui, target, &tag) {
         return;
     }
     if let Some(hosted) = plugin.hosted.as_deref() {
@@ -308,7 +245,7 @@ fn page_of(app: &LoopcraftApp, target: PluginTarget, plugin: &Plugin) -> usize {
 }
 
 /// The command that sets a parameter of `target`, without the `param`/`value` fields.
-fn param_command(target: Place) -> (&'static str, Value) {
+pub(crate) fn param_command(target: Place) -> (&'static str, Value) {
     match target {
         Place::Channel(i) => ("channel.param", json!({"channel": i})),
         Place::Effect(i, s) => ("mixer.effect", json!({"insert": i, "slot": s})),
@@ -316,7 +253,7 @@ fn param_command(target: Place) -> (&'static str, Value) {
 }
 
 /// What an automation clip of the parameter `id` of the installed plugin in `target` drives.
-fn plugin_param_target(project: &Project, target: Place, id: u32) -> Value {
+pub(crate) fn plugin_param_target(project: &Project, target: Place, id: u32) -> Value {
     match target {
         Place::Channel(i) => json!({"type": "channel-plugin-param", "channel": project.channels.get(i).map(|c| c.id), "id": id}),
         Place::Effect(i, s) => json!({"type": "effect-plugin-param", "insert": i, "slot": s, "id": id}),
@@ -893,18 +830,6 @@ fn installed(app: &mut LoopcraftApp, ui: &mut Ui, place: Place, tag: &str, hoste
     // The copy the song plays, and what became of it.
     let hosts = app.session.with_renderer(|r| r.hosts());
     let handle = hosts.get(hosted.uid).and_then(|shared| shared.try_lock().ok().map(|plugin| plugin.handle())).filter(|handle| *handle != 0);
-    if app.editor_wanted == Some(hosted.uid) {
-        if let (Some(handle), Some(host)) = (handle, app.plugin_host.as_mut()) {
-            app.editor_wanted = None;
-            if let Err(why) = host.open_editor(handle, &hosted.name) {
-                app.status = why;
-            }
-        } else if hosts.failure(hosted.uid).is_some() {
-            app.editor_wanted = None;
-        } else {
-            ui.ctx().request_repaint();
-        }
-    }
     let (status, open) = {
         let host = app.plugin_host.as_ref();
         let status = match (handle, hosts.failure(hosted.uid)) {

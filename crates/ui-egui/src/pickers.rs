@@ -120,6 +120,7 @@ pub(crate) fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
     }
     overlay(app, ui);
     crate::plugin_menu::show(app, ui.ctx());
+    crate::plugin_window::show(app, ui.ctx());
 }
 
 fn body(app: &mut LoopcraftApp, ui: &mut Ui, tool: Tool) {

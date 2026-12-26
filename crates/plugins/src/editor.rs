@@ -54,16 +54,27 @@ mod win32 {
     use std::ffi::c_void;
     use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 
-    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
-    use windows_sys::Win32::Graphics::Gdi::{COLOR_WINDOW, HBRUSH};
+    use std::collections::HashMap;
+    use std::sync::{Mutex, PoisonError};
+
+    use loopcraft_audio::hosted::MenuEntry;
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+    use windows_sys::Win32::Graphics::Gdi::{
+        BeginPaint, COLOR_WINDOW, ClientToScreen, CreateFontW, CreatePen, CreateSolidBrush, DT_END_ELLIPSIS, DT_LEFT, DT_SINGLELINE, DT_VCENTER,
+        DeleteObject, DrawTextW, EndPaint, FillRect, HBRUSH, InvalidateRect, LineTo, MoveToEx, PAINTSTRUCT, PS_SOLID, Polygon, RoundRect,
+        SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+    };
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::System::Threading::GetCurrentThreadId;
     use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        AdjustWindowRectEx, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetWindowLongPtrW, IDC_ARROW, LoadCursorW,
+        AdjustWindowRectEx, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetWindowLongPtrW, IDC_ARROW, LoadCursorW,
         RegisterClassW, SW_HIDE, SW_SHOWNORMAL, SWP_NOMOVE, SWP_NOZORDER, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_CLOSE,
-        WNDCLASSW, WS_CAPTION, WS_EX_TOOLWINDOW, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_THICKFRAME,
+        AppendMenuW, CreatePopupMenu, DestroyMenu, GWLP_HWNDPARENT, GetClientRect, GetParent, GetWindowRect, HMENU, HTCAPTION, HTCLIENT, MF_CHECKED,
+        MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN, TrackPopupMenu,
+        WM_APP, WM_LBUTTONDOWN, WM_NCHITTEST, WM_PAINT, WS_BORDER, WS_CHILD, WS_CLIPCHILDREN, WS_POPUP, WS_VISIBLE,
+        WNDCLASSW, WS_EX_TOOLWINDOW,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CallNextHookEx, GA_ROOT, GetAncestor, GetClassNameW, GetForegroundWindow, HHOOK, MSG,
@@ -75,6 +86,187 @@ mod win32 {
 
     const CLASS: &[u16] = &[b'L' as u16, b'C' as u16, b'P' as u16, b'l' as u16, b'u' as u16, b'g' as u16, 0];
 
+    const CLIENT: &[u16] = &[b'L' as u16, b'C' as u16, b'P' as u16, b'l' as u16, b'u' as u16, b'g' as u16, b'C' as u16, 0];
+
+    /// Asks a window to show the menu the interface left for it.
+    const SHOW_MENU: u32 = WM_APP + 1;
+
+    /// What the interface knows of an editor's window: its title, and the menu to show next.
+    #[derive(Default)]
+    struct Bar {
+        title: String,
+        menu: Vec<MenuEntry>,
+    }
+
+    static BARS: Mutex<Option<HashMap<isize, Bar>>> = Mutex::new(None);
+    /// What was picked in a window's menu; 0 says its arrow was pressed and it wants one.
+    static PICKS: Mutex<Vec<(isize, u32)>> = Mutex::new(Vec::new());
+    /// Where each plugin's window last stood, so that one reopened comes back there.
+    static PLACES: Mutex<Option<HashMap<String, (i32, i32)>>> = Mutex::new(None);
+    /// The window made last, for its opener to claim.
+    static LAST_OPENED: AtomicIsize = AtomicIsize::new(0);
+    static MENU_OPEN: AtomicBool = AtomicBool::new(false);
+
+    fn bars<R>(with: impl FnOnce(&mut HashMap<isize, Bar>) -> R) -> R {
+        with(BARS.lock().unwrap_or_else(PoisonError::into_inner).get_or_insert_with(HashMap::new))
+    }
+
+    fn pick(window: HWND, id: u32) {
+        PICKS.lock().unwrap_or_else(PoisonError::into_inner).push((window as isize, id));
+        crate::wake();
+    }
+
+    /// The height of the strip over the editor, and the width of each of its two buttons.
+    fn bar_height(window: HWND) -> i32 {
+        // SAFETY: a query on a window, or 0 for none.
+        let dpi = if window.is_null() { 0 } else { unsafe { GetDpiForWindow(window) } };
+        let scale = if dpi == 0 { scale() } else { f64::from(dpi) / 96.0 };
+        (30.0 * scale).round() as i32
+    }
+
+    fn rgb(r: u8, g: u8, b: u8) -> u32 {
+        u32::from(r) | (u32::from(g) << 8) | (u32::from(b) << 16)
+    }
+
+    /// The strip: the arrow that opens the menu, the plugin's name, and the cross that closes.
+    fn paint(window: HWND) {
+        let title = bars(|b| b.get(&(window as isize)).map(|bar| bar.title.clone())).unwrap_or_default();
+        let height = bar_height(window);
+        // SAFETY: painting our own window between BeginPaint and EndPaint; every object made is deleted.
+        unsafe {
+            let mut ps: PAINTSTRUCT = std::mem::zeroed();
+            let dc = BeginPaint(window, &mut ps);
+            let mut client: RECT = std::mem::zeroed();
+            GetClientRect(window, &mut client);
+            let strip = RECT { left: 0, top: 0, right: client.right, bottom: height };
+            let back = CreateSolidBrush(rgb(52, 58, 64));
+            FillRect(dc, &strip, back);
+            let orange = CreatePen(PS_SOLID, 2, rgb(232, 146, 46));
+            let fill = CreateSolidBrush(rgb(232, 146, 46));
+            let grey = CreatePen(PS_SOLID, 2, rgb(205, 210, 214));
+            let old_pen = SelectObject(dc, orange);
+            let old_brush = SelectObject(dc, back);
+            let pad = height / 8;
+            RoundRect(dc, pad + 1, pad, height - pad, height - pad, pad * 2, pad * 2);
+            SelectObject(dc, fill);
+            let (cx, cy, s) = (height / 2, height / 2, height / 7);
+            let triangle = [POINT { x: cx - s, y: cy - s / 2 }, POINT { x: cx + s, y: cy - s / 2 }, POINT { x: cx, y: cy + s }];
+            Polygon(dc, triangle.as_ptr(), 3);
+            SelectObject(dc, grey);
+            let x = client.right - height / 2;
+            MoveToEx(dc, x - s, cy - s, std::ptr::null_mut());
+            LineTo(dc, x + s + 1, cy + s + 1);
+            MoveToEx(dc, x + s, cy - s, std::ptr::null_mut());
+            LineTo(dc, x - s - 1, cy + s + 1);
+            let face = wide("Segoe UI");
+            let font = CreateFontW(-(height * 9 / 20), 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr());
+            let old_font = SelectObject(dc, font);
+            SetBkMode(dc, TRANSPARENT as i32);
+            SetTextColor(dc, rgb(236, 239, 241));
+            let text = wide(&title);
+            let mut room = RECT { left: height + pad, top: 0, right: client.right - height, bottom: height };
+            DrawTextW(dc, text.as_ptr(), -1, &mut room, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            SelectObject(dc, old_font);
+            SelectObject(dc, old_pen);
+            SelectObject(dc, old_brush);
+            for object in [back, fill, orange, grey, font] {
+                DeleteObject(object);
+            }
+            EndPaint(window, &ps);
+        }
+    }
+
+    fn popup(entries: &[MenuEntry]) -> HMENU {
+        // SAFETY: a menu of our own, filled with strings that outlive each call (Windows copies them).
+        unsafe {
+            let menu = CreatePopupMenu();
+            for entry in entries {
+                if entry.label.is_empty() {
+                    AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+                    continue;
+                }
+                let label = wide(&entry.label.replace('&', "&&"));
+                let mut flags = MF_STRING;
+                if entry.checked {
+                    flags |= MF_CHECKED;
+                }
+                if !entry.enabled {
+                    flags |= MF_GRAYED;
+                }
+                if entry.sub.is_empty() {
+                    AppendMenuW(menu, flags, entry.id as usize, label.as_ptr());
+                } else {
+                    AppendMenuW(menu, flags | MF_POPUP, popup(&entry.sub) as usize, label.as_ptr());
+                }
+            }
+            menu
+        }
+    }
+
+    /// Shows the menu left for `window` under its arrow, and notes what was picked.
+    fn show_popup(window: HWND) {
+        // Copied out: the menu runs a message loop, in which the interface goes on.
+        let entries = bars(|b| b.get(&(window as isize)).map(|bar| bar.menu.clone())).unwrap_or_default();
+        if entries.is_empty() {
+            return;
+        }
+        let menu = popup(&entries);
+        let mut at = POINT { x: 0, y: bar_height(window) };
+        MENU_OPEN.store(true, Ordering::Release);
+        // SAFETY: our own window and menu; destroying it takes its submenus with it.
+        let chosen = unsafe {
+            ClientToScreen(window, &mut at);
+            SetForegroundWindow(window);
+            let chosen = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN, at.x, at.y, 0, window, std::ptr::null());
+            DestroyMenu(menu);
+            chosen
+        };
+        MENU_OPEN.store(false, Ordering::Release);
+        if chosen > 0 {
+            pick(window, chosen as u32);
+        }
+    }
+
+    pub fn claim_last() -> Option<isize> {
+        Some(LAST_OPENED.swap(0, Ordering::AcqRel)).filter(|w| *w != 0)
+    }
+
+    /// Titles the window `window` and sets whether it is Detached: a window of its own, which the
+    /// app's no longer keeps under it.
+    pub fn set_bar(window: isize, title: &str, detached: bool) {
+        let changed = bars(|b| {
+            let Some(bar) = b.get_mut(&window) else { return false };
+            let changed = bar.title != title;
+            if changed {
+                bar.title = title.to_string();
+            }
+            changed
+        });
+        let hwnd = window as HWND;
+        let owner = if detached { 0 } else { OWNER.load(Ordering::Acquire) };
+        // SAFETY: our own window.
+        unsafe {
+            if changed {
+                InvalidateRect(hwnd, std::ptr::null(), 1);
+            }
+            if GetWindowLongPtrW(hwnd, GWLP_HWNDPARENT) != owner {
+                SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, owner);
+            }
+        }
+    }
+
+    pub fn show_menu(window: isize, entries: Vec<MenuEntry>) {
+        let there = bars(|b| b.get_mut(&window).map(|bar| bar.menu = entries).is_some());
+        if there {
+            // SAFETY: our own window.
+            unsafe { PostMessageW(window as HWND, SHOW_MENU, 0, 0) };
+        }
+    }
+
+    pub fn take_picks() -> Vec<(isize, u32)> {
+        std::mem::take(&mut *PICKS.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
     fn wide(text: &str) -> Vec<u16> {
         text.encode_utf16().chain(std::iter::once(0)).collect()
     }
@@ -85,7 +277,7 @@ mod win32 {
         if code >= 0 && w == PM_REMOVE as WPARAM && l != 0 {
             // SAFETY: WH_GETMESSAGE supplies a writable MSG for this call.
             let message = unsafe { &mut *(l as *mut MSG) };
-            if message.message == WM_KEYDOWN && message.wParam == WPARAM::from(VK_ESCAPE) {
+            if message.message == WM_KEYDOWN && message.wParam == WPARAM::from(VK_ESCAPE) && !MENU_OPEN.load(Ordering::Acquire) {
                 // SAFETY: these calls inspect the message's HWND and our registered class.
                 unsafe {
                     let root = GetAncestor(message.hwnd, GA_ROOT);
@@ -122,22 +314,66 @@ mod win32 {
             crate::wake();
             return 0;
         }
+        if message == WM_PAINT {
+            paint(window);
+            return 0;
+        }
+        if message == SHOW_MENU {
+            show_popup(window);
+            return 0;
+        }
+        if message == WM_LBUTTONDOWN {
+            let (x, y) = ((l & 0xffff) as i16 as i32, ((l >> 16) & 0xffff) as i16 as i32);
+            let height = bar_height(window);
+            // SAFETY: a query on our own window.
+            let right = unsafe {
+                let mut client: RECT = std::mem::zeroed();
+                GetClientRect(window, &mut client);
+                client.right
+            };
+            if y < height && x < height {
+                pick(window, 0);
+            } else if y < height && x >= right - height {
+                // SAFETY: our own window.
+                unsafe { PostMessageW(window, WM_CLOSE, 0, 0) };
+            }
+            return 0;
+        }
+        if message == WM_NCHITTEST {
+            // SAFETY: the default answer, then where the pointer is within our own window.
+            unsafe {
+                let hit = DefWindowProcW(window, message, w, l);
+                if hit != HTCLIENT as LRESULT {
+                    return hit;
+                }
+                let mut rect: RECT = std::mem::zeroed();
+                GetWindowRect(window, &mut rect);
+                let (x, y) = ((l & 0xffff) as i16 as i32 - rect.left, ((l >> 16) & 0xffff) as i16 as i32 - rect.top);
+                let height = bar_height(window);
+                // The strip between its buttons drags the window.
+                return if y < height && x > height && x < rect.right - rect.left - height { HTCAPTION as LRESULT } else { hit };
+            }
+        }
         // SAFETY: what Windows hands every window procedure.
         unsafe { DefWindowProcW(window, message, w, l) }
     }
 
     pub struct Window {
         hwnd: HWND,
+        /// The child of it that the editor is embedded in, under the strip.
+        client: HWND,
+        title: String,
         key_hook: HHOOK,
         closed: Box<AtomicBool>,
-        style: u32,
     }
 
     impl Window {
-        pub fn open(title: &str, width: u32, height: u32, resizable: bool) -> Result<Window, String> {
-            let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | if resizable { WS_THICKFRAME } else { 0 };
+        pub fn open(title: &str, width: u32, height: u32, _resizable: bool) -> Result<Window, String> {
+            // No frame of Windows' own: the strip we paint is the title bar. (A drag of the edges was
+            // never passed on to the editor, so none is offered.)
+            let style = WS_POPUP | WS_BORDER | WS_CLIPCHILDREN;
             let closed = Box::new(AtomicBool::new(false));
-            // SAFETY: plain Win32 calls with arguments that outlive them; the class is registered
+            // SAFETY: plain Win32 calls with arguments that outlive them; the classes are registered
             // once (a second registration fails harmlessly).
             unsafe {
                 let instance = GetModuleHandleW(std::ptr::null());
@@ -150,16 +386,28 @@ mod win32 {
                     ..std::mem::zeroed()
                 };
                 RegisterClassW(&class);
-                let (w, h) = outer(style, width, height);
-                let title = wide(title);
+                let inner = WNDCLASSW { lpfnWndProc: Some(DefWindowProcW), lpszClassName: CLIENT.as_ptr(), ..class };
+                RegisterClassW(&inner);
                 let owner = OWNER.load(Ordering::Acquire) as HWND;
+                let (w, h) = outer(owner, style, width, height);
+                let mut over: RECT = std::mem::zeroed();
+                let (mut x, mut y) = (120, 120);
+                if !owner.is_null() && GetWindowRect(owner, &mut over) != 0 {
+                    x = over.left + ((over.right - over.left - w) / 2).max(0);
+                    y = over.top + ((over.bottom - over.top - h) / 2).max(0);
+                }
+                let kept = PLACES.lock().unwrap_or_else(PoisonError::into_inner).as_ref().and_then(|p| p.get(title).copied());
+                if let Some(kept) = kept {
+                    (x, y) = kept;
+                }
+                let name = wide(title);
                 let hwnd = CreateWindowExW(
                     WS_EX_TOOLWINDOW,
                     CLASS.as_ptr(),
-                    title.as_ptr(),
+                    name.as_ptr(),
                     style,
-                    CW_USEDEFAULT,
-                    CW_USEDEFAULT,
+                    x,
+                    y,
                     w,
                     h,
                     owner,
@@ -170,14 +418,34 @@ mod win32 {
                 if hwnd.is_null() {
                     return Err("Windows would not make a window for the editor".into());
                 }
+                let client = CreateWindowExW(
+                    0,
+                    CLIENT.as_ptr(),
+                    std::ptr::null(),
+                    WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN,
+                    0,
+                    bar_height(hwnd),
+                    width.min(16384) as i32,
+                    height.min(16384) as i32,
+                    hwnd,
+                    std::ptr::null_mut(),
+                    instance,
+                    std::ptr::null(),
+                );
+                if client.is_null() {
+                    DestroyWindow(hwnd);
+                    return Err("Windows would not make a window for the editor".into());
+                }
+                bars(|b| b.insert(hwnd as isize, Bar { title: title.to_string(), menu: Vec::new() }));
+                LAST_OPENED.store(hwnd as isize, Ordering::Release);
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, (&raw const *closed) as isize);
                 let key_hook = SetWindowsHookExW(WH_GETMESSAGE, Some(editor_keys), std::ptr::null_mut(), GetCurrentThreadId());
-                Ok(Window { hwnd, key_hook, closed, style })
+                Ok(Window { hwnd, client, title: title.to_string(), key_hook, closed })
             }
         }
 
         pub fn handle(&self) -> *mut c_void {
-            self.hwnd
+            self.client
         }
 
         pub fn show(&self) {
@@ -194,9 +462,7 @@ mod win32 {
 
         /// The editor in it is now `width` × `height`.
         pub fn resize(&mut self, width: u32, height: u32) {
-            let (w, h) = outer(self.style, width, height);
-            // SAFETY: our own window.
-            unsafe { SetWindowPos(self.hwnd, std::ptr::null_mut(), 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER) };
+            resize_handle(self.client, width, height);
         }
 
         pub fn closed(&self) -> bool {
@@ -218,28 +484,38 @@ mod win32 {
                 if !self.key_hook.is_null() {
                     UnhookWindowsHookEx(self.key_hook);
                 }
+                let mut rect: RECT = std::mem::zeroed();
+                if GetWindowRect(self.hwnd, &mut rect) != 0 {
+                    let mut places = PLACES.lock().unwrap_or_else(PoisonError::into_inner);
+                    places.get_or_insert_with(HashMap::new).insert(self.title.clone(), (rect.left, rect.top));
+                }
+                bars(|b| b.remove(&(self.hwnd as isize)));
                 SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
                 DestroyWindow(self.hwnd);
             }
         }
     }
 
-    /// The window's size for an editor of `width` × `height` in it.
-    fn outer(style: u32, width: u32, height: u32) -> (i32, i32) {
-        let mut rect = RECT { left: 0, top: 0, right: width.min(16384) as i32, bottom: height.min(16384) as i32 };
+    /// The window's size for an editor of `width` × `height` under its strip.
+    fn outer(near: HWND, style: u32, width: u32, height: u32) -> (i32, i32) {
+        let below = bar_height(near);
+        let mut rect = RECT { left: 0, top: 0, right: width.min(16384) as i32, bottom: height.min(16384) as i32 + below };
         // SAFETY: a plain calculation on our own rectangle.
         unsafe { AdjustWindowRectEx(&mut rect, style, 0, WS_EX_TOOLWINDOW) };
         (rect.right - rect.left, rect.bottom - rect.top)
     }
 
-    /// Makes the window `handle` the size that holds an editor of `width` × `height`.
+    /// Makes the window around `handle` the size that holds an editor of `width` × `height`.
     pub fn resize_handle(handle: *mut c_void, width: u32, height: u32) {
         use windows_sys::Win32::UI::WindowsAndMessaging::{GWL_STYLE, GetWindowLongW};
-        // SAFETY: a query and a resize of one of our own windows.
+        // SAFETY: queries and resizes of our own windows: the editor's holder and the one around it.
         unsafe {
-            let style = GetWindowLongW(handle, GWL_STYLE) as u32;
-            let (w, h) = outer(style, width, height);
-            SetWindowPos(handle, std::ptr::null_mut(), 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER);
+            let window = GetParent(handle);
+            let style = GetWindowLongW(window, GWL_STYLE) as u32;
+            let (w, h) = outer(window, style, width, height);
+            SetWindowPos(window, std::ptr::null_mut(), 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER);
+            SetWindowPos(handle, std::ptr::null_mut(), 0, bar_height(window), width.min(16384) as i32, height.min(16384) as i32, SWP_NOZORDER);
+            InvalidateRect(window, std::ptr::null(), 1);
         }
     }
 
@@ -253,7 +529,7 @@ mod win32 {
 }
 
 #[cfg(windows)]
-pub use win32::{Window, resize_handle, scale};
+pub use win32::{Window, claim_last, resize_handle, scale, set_bar, show_menu, take_picks};
 
 /// Names the app's window, which editor windows belong to (a Win32 `HWND`, an X11 window id;
 /// nothing elsewhere).

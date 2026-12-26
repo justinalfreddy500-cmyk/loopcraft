@@ -154,6 +154,17 @@ pub trait Plugin: Send {
 
 pub type Shared = Arc<Mutex<Box<dyn Plugin>>>;
 
+/// One row of the menu of a plugin editor's window, as the interface asks the host to show it.
+/// An empty label is a line between groups; `id` 0 is a row that only opens `sub` or heads a group.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MenuEntry {
+    pub id: u32,
+    pub label: String,
+    pub checked: bool,
+    pub enabled: bool,
+    pub sub: Vec<MenuEntry>,
+}
+
 /// What automation sends installed plugins in one block, kept together by plugin (its loaded
 /// copy's uid), each plugin's changes in the order they were sent: a plugin takes its share
 /// ([`Sent::of`]) with [`Plugin::automate`] just before the block's [`Plugin::process`], under the

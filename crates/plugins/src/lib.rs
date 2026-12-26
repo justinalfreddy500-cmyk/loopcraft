@@ -86,8 +86,61 @@ pub fn idle() {
     editor::idled(next);
 }
 
+/// Which of our windows holds the editor of each copy.
+#[cfg(windows)]
+static WINDOWS_OF: std::sync::Mutex<Vec<(u64, isize)>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(windows)]
+fn window_of(handle: u64) -> Option<isize> {
+    WINDOWS_OF.lock().ok()?.iter().find(|(h, _)| *h == handle).map(|(_, w)| *w)
+}
+
+/// Titles the editor window of `handle` and sets whether it is Detached.
+pub fn set_editor_window(handle: u64, title: &str, detached: bool) {
+    #[cfg(windows)]
+    if let Some(window) = window_of(handle) {
+        editor::set_bar(window, title, detached);
+    }
+    #[cfg(not(windows))]
+    let _ = (handle, title, detached);
+}
+
+/// Shows `menu` under the arrow of the editor window of `handle`.
+pub fn show_editor_menu(handle: u64, menu: Vec<hosted::MenuEntry>) {
+    #[cfg(windows)]
+    if let Some(window) = window_of(handle) {
+        editor::show_menu(window, menu);
+    }
+    #[cfg(not(windows))]
+    let _ = (handle, menu);
+}
+
+/// What was picked in the editor windows' menus since last asked: the copy, and the row's id
+/// (0: its arrow was pressed, and it wants its menu).
+pub fn take_editor_picks() -> Vec<(u64, u32)> {
+    #[cfg(windows)]
+    {
+        let picks = editor::take_picks();
+        picks.into_iter().filter_map(|(window, id)| WINDOWS_OF.lock().ok()?.iter().find(|(_, w)| *w == window).map(|(h, _)| (*h, id))).collect()
+    }
+    #[cfg(not(windows))]
+    Vec::new()
+}
+
 /// Shows the editor of the copy named `handle` ([`Plugin::handle`]), titled `title`. Main thread.
 pub fn open_editor(handle: u64, title: &str) -> Result<(), String> {
+    #[cfg(windows)]
+    let _ = editor::claim_last();
+    let shown = show_editor(handle, title);
+    #[cfg(windows)]
+    if let (Some(window), Ok(mut list)) = (editor::claim_last(), WINDOWS_OF.lock()) {
+        list.retain(|(h, w)| *h != handle && *w != window);
+        list.push((handle, window));
+    }
+    shown
+}
+
+fn show_editor(handle: u64, title: &str) -> Result<(), String> {
     if let Some(instance) = vst3::instance(handle) {
         if !instance.has_editor() {
             return Err(format!("{} has no editor that can be shown here", instance.name));

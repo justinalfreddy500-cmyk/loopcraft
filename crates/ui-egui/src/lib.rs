@@ -61,6 +61,7 @@ mod plots;
 mod plugin;
 mod plugin_manage;
 mod plugin_menu;
+mod plugin_window;
 mod plugin_picker;
 mod project_picker;
 mod rack;
@@ -210,6 +211,8 @@ pub trait AudioSettingsHost {
 
 /// Installed plugins' own editors, supplied by hosts that load plugins
 /// ([`loopcraft_engine::hosting`]). A copy is named by its handle ([`loopcraft_audio::hosted::Plugin::handle`]).
+pub use loopcraft_audio::hosted::MenuEntry;
+
 pub trait PluginHost {
     /// Does what the plugins left for the interface's thread. Called every frame, and when woken
     /// while the window is hidden and nothing is drawn.
@@ -223,6 +226,14 @@ pub trait PluginHost {
     }
     /// Closes only the native editor. Its plug-in stays loaded in the project.
     fn close_editor(&mut self, _handle: u64) {}
+    /// Titles the editor window of `handle` and sets whether it is Detached.
+    fn set_editor_window(&mut self, _handle: u64, _title: &str, _detached: bool) {}
+    /// Shows `menu` under the arrow of the editor window of `handle`.
+    fn show_editor_menu(&mut self, _handle: u64, _menu: Vec<MenuEntry>) {}
+    /// What was picked in the editor windows since last asked: the copy and the row (0: the arrow).
+    fn take_editor_picks(&mut self) -> Vec<(u64, u32)> {
+        Vec::new()
+    }
     /// What stopped the copy `handle`, when its code crashed.
     fn stopped(&self, handle: u64) -> Option<String>;
 }
@@ -504,6 +515,8 @@ pub struct LoopcraftApp {
     pub(crate) plugin_host: Option<Box<dyn PluginHost>>,
     /// The installed plugin (by its uid) whose own editor is to show as soon as it is loaded.
     pub(crate) editor_wanted: Option<u64>,
+    /// What the installed plugins' own windows need kept.
+    pub(crate) hosted_windows: plugin_window::Hosted,
     /// The plugin menu of a mixer slot or of the rack's add button, while it is open.
     pub(crate) plugin_menu: Option<plugin_menu::Open>,
     /// Last frame's answer to "should the audio input be captured now?".
@@ -652,6 +665,7 @@ impl LoopcraftApp {
             file_panels: None,
             recorder: None,
             editor_wanted: None,
+            hosted_windows: Default::default(),
             plugin_menu: None,
             plugin_host: None,
             capture_wanted: false,
@@ -1388,17 +1402,24 @@ impl LoopcraftApp {
     /// Opens the editor window of `target`, or brings it to the front where it is already open
     /// behind another window.
     pub(crate) fn open_plugin(&mut self, target: PluginTarget) {
-        if !self.plugin_windows.contains(&target) {
-            self.plugin_windows.push(target);
-        }
-        self.desk.reveal(Panel::Plugin(target));
-        // Picking an installed plugin shows its own editor too, where its controls are.
+        // An installed plugin shows its own window and nothing beside it; the desk's window is for
+        // one that has no window of its own, or cannot be loaded.
         let project = &self.session.project;
         let plugin = match target {
             PluginTarget::Channel(id) => project.channels.iter().find(|c| c.id == id).map(|c| &c.plugin),
             PluginTarget::Effect(insert, slot) => project.mixer.get(insert).and_then(|m| m.effects.get(slot)).map(|e| &e.plugin),
         };
         self.editor_wanted = plugin.and_then(|p| p.hosted.as_deref()).map(|h| h.uid);
+        if self.editor_wanted.is_none() || self.plugin_host.is_none() {
+            self.show_plugin_panel(target);
+        }
+    }
+
+    pub(crate) fn show_plugin_panel(&mut self, target: PluginTarget) {
+        if !self.plugin_windows.contains(&target) {
+            self.plugin_windows.push(target);
+        }
+        self.desk.reveal(Panel::Plugin(target));
     }
 
     /// One event of the note-recording pass (the engine's `recopts` module): everything a take

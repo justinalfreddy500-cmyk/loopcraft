@@ -142,7 +142,7 @@ pub(crate) struct Pending {
     /// `preset.save`'s parameters while the user is asked whether to replace their preset.
     replace: Option<Value>,
     /// The command the open prompt runs with the typed `name`.
-    prompt: Option<(&'static str, Value)>,
+    pub(crate) prompt: Option<(&'static str, Value)>,
     /// The pick asked for since the last pass, sent through the frame's host by [`show`].
     ask: Option<(FileDialog, Then)>,
     /// The user already answered the unsaved-changes question for the next command.

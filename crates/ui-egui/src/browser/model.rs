@@ -44,6 +44,8 @@ pub(crate) enum Tab {
     Files,
     /// Every file, instrument, effect and preset the user starred.
     Favorites,
+    /// Project context for an external assistant.
+    Assistant,
 }
 
 #[cfg(test)]

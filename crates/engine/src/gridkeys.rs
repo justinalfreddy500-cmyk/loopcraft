@@ -121,7 +121,8 @@ fn grid(p: &Value) -> u32 {
 /// A note at the cursor, a slide or portamento note as the draw mode says. One that already
 /// starts there on that key is not written twice: it is answered with instead (`added` false).
 fn add(s: &mut Session, p: &Value) -> Result<Value> {
-    let at = point(p)?;
+    let (start, key) = point(p)?;
+    let at = (start, s.view.piano.locked_pitch(key));
     let len = tick(p, "len").unwrap_or(2 * STEP).max(1);
     let vel = num(p, "vel").map_or(Note::default().vel, |v| v.clamp(0.0, 1.0) as f32);
     let (slide, porta) = (flag(p, "slide")?.unwrap_or(false), flag(p, "porta")?.unwrap_or(false));

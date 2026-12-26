@@ -51,7 +51,7 @@ pub(super) fn carry_draw(app: &mut LoopcraftApp, out: &mut PianoRollOutput, in_k
 
 pub(super) enum Drag {
     Resize,
-    Select { origin: Pos2 },
+    Select { origin: Pos2, note: Option<usize> },
 }
 
 /// The primary button pressed on a note's right edge: a resize begins from it once the pointer
@@ -357,7 +357,8 @@ pub(super) fn apply(app: &mut LoopcraftApp, ui: &mut Ui, out: &mut PianoRollOutp
                 let mut held = Held::default();
                 held.keep(&app.session.project);
                 app.piano.band_base = Some((selection, held));
-                app.piano.drag = Some(Drag::Select { origin: at });
+                let note = live.iter().rposition(|note| note_rect(note).contains(at));
+                app.piano.drag = Some(Drag::Select { origin: at, note });
             }
             if !matches!(tool, Tool::Draw | Tool::Paint | Tool::Select) {
                 continue;
@@ -391,17 +392,24 @@ pub(super) fn apply(app: &mut LoopcraftApp, ui: &mut Ui, out: &mut PianoRollOutp
                 commit_stretch(app, channel, &stretch.indexes, tick, cell);
             }
             let live = shown(&app.session.project, pattern, ch.id).map_or(&[][..], Vec::as_slice);
-            let boxed = if let Some(Drag::Select { origin }) = app.piano.drag.take()
+            let boxed = if let Some(Drag::Select { origin, note }) = app.piano.drag.take()
                 && let Some((mut keep, mut held)) = app.piano.band_base.take()
-                && origin.distance(at) > ui.ctx().options(|o| o.input_options.max_click_dist)
                 && !escaped
             {
-                if held.stale(&app.session.project, |a, b| shown(a, pattern, ch.id) == shown(b, pattern, ch.id)) {
-                    keep.clear();
+                let stale = held.stale(&app.session.project, |a, b| shown(a, pattern, ch.id) == shown(b, pattern, ch.id));
+                if origin.distance(at) > ui.ctx().options(|o| o.input_options.max_click_dist) {
+                    if stale {
+                        keep.clear();
+                    }
+                    let band = Rect::from_two_pos(origin, at);
+                    app.piano.selected = live.iter().enumerate().filter(|(i, n)| keep.contains(i) || note_rect(n).intersects(band)).map(|(i, _)| i).collect();
+                    out.select = None;
+                } else {
+                    if let Some(index) = note.filter(|_| !stale) {
+                        app.piano.selected = app.piano.pressed(index, true);
+                    }
+                    out.select = None;
                 }
-                let band = Rect::from_two_pos(origin, at);
-                app.piano.selected = live.iter().enumerate().filter(|(i, n)| keep.contains(i) || note_rect(n).intersects(band)).map(|(i, _)| i).collect();
-                out.select = None;
                 out.place.clear();
                 out.edit = None;
                 true
@@ -446,7 +454,7 @@ pub(super) fn apply(app: &mut LoopcraftApp, ui: &mut Ui, out: &mut PianoRollOutp
     }
     // Keep the additive box live for shortcuts while held. Discard only its
     // saved indexes if the note list changes underneath the pointer.
-    if let Some(Drag::Select { origin }) = app.piano.drag
+    if let Some(Drag::Select { origin, .. }) = app.piano.drag
         && let Some((keep, held)) = &mut app.piano.band_base
         && let Some(to) = pointer.filter(|at| origin.distance(*at) > max_click)
     {
@@ -459,6 +467,23 @@ pub(super) fn apply(app: &mut LoopcraftApp, ui: &mut Ui, out: &mut PianoRollOutp
         out.select = None;
         out.edit = None;
         out.place.clear();
+    }
+    let painter = ui.painter().with_clip_rect(grid.intersect(ui.clip_rect()));
+    let stroke = ui.visuals().selection.stroke;
+    let live = shown(&app.session.project, pattern, ch.id).map_or(&[][..], Vec::as_slice);
+    for note in app.piano.selected.iter().filter_map(|&index| live.get(index)) {
+        let rect = note_rect(note).intersect(grid);
+        if rect.is_positive() {
+            painter.rect_stroke(rect, 0, stroke, egui::StrokeKind::Inside);
+        }
+    }
+    if let Some(Drag::Select { origin, .. }) = app.piano.drag
+        && let Some(end) = pointer.filter(|&end| origin.distance(end) > max_click)
+    {
+        let rect = Rect::from_two_pos(origin, end).intersect(grid);
+        if rect.is_positive() {
+            painter.rect_stroke(rect, 0, stroke, egui::StrokeKind::Inside);
+        }
     }
     if edge_used {
         app.piano.claimed = true;

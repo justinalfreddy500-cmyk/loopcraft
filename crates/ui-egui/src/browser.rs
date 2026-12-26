@@ -34,6 +34,7 @@ use craft::ui::menu::{Menu, MenuItem};
 use craft::ui::primitives::IconSpec;
 use craft::ui::runtime::env::{Env, with_env};
 use craft::ui::runtime::focus::FocusRequest;
+use craft::ui::runtime::open::{OpenRequest, request_open};
 use craft::ui::style::{StyleCx, SurfaceKind};
 use craft::ui::tabs::{Tab as TabFace, TabKind, TabStrip};
 use craft::ui::text::TextField;
@@ -103,12 +104,13 @@ pub(super) const LEAST_WIDTH: f32 = 150.0;
 
 /// The tabs in the order the tab row shows them: the tab, the name in its key, what assistive
 /// technology calls it, its glyph and its tooltip.
-const TABS: [(Tab, &str, &str, Icon, &str); 5] = [
+const TABS: [(Tab, &str, &str, Icon, &str); 6] = [
     (Tab::All, "all", "All", Icon::Wave, "All: the project, the plugins and your folders"),
     (Tab::Project, "project", "Project", Icon::File, "Current project: its patterns, history and channels"),
     (Tab::Plugins, "plugins", "Plugins", Icon::Speaker, "Plugin database: the instruments and effects, and their presets"),
     (Tab::Files, "files", "Files", Icon::Folder, "Files: the folders you have added"),
     (Tab::Favorites, "favorites", "Favourites", Icon::Star, "Favourites: every file, instrument, effect and preset you starred"),
+    (Tab::Assistant, "assistant", "Assistant", Icon::Help, "Project context and ChatGPT in your browser"),
 ];
 
 /// The star at a row's end that keeps it in the Favourites tab.
@@ -280,7 +282,7 @@ struct Typed {
 /// The footer: the TAGS key and its menu, the search field, Reveal (on platforms with a
 /// file manager) and Find. `focus` gives the search field the caret, in the pass Tools ▸
 /// Browser find asked for it. Escape clears the search; a tag picked narrows the tree to it.
-fn footer(app: &mut LoopcraftApp, ui: &mut Ui, tree: &Tree, focus: bool) -> Typed {
+fn search_bar(app: &mut LoopcraftApp, ui: &mut Ui, tree: &Tree, focus: bool) -> Typed {
     let mut all: Vec<String> = library::tags().into_values().flatten().collect();
     all.sort();
     all.dedup();
@@ -568,7 +570,7 @@ fn tree_list(app: &mut LoopcraftApp, ui: &mut Ui, tree: &Arc<Tree>, reveal: Opti
 }
 
 /// The browser panel's body, for the dock (`Panel::Browser`): the title bar and the tabs at the
-/// top, the footer and the panel about the selected file at the bottom, the tree between them. The
+/// top, the search controls before the tree, and details about the selected file below it. The
 /// dock draws the panel's surface and edge.
 pub(crate) fn show(app: &mut LoopcraftApp, ui: &mut Ui, back: Option<&str>) {
     let asked = actions::search_requests(app);
@@ -580,14 +582,31 @@ pub(crate) fn show(app: &mut LoopcraftApp, ui: &mut Ui, back: Option<&str>) {
     let _ = content.show(ui, |ui, _| {
         let center = !craft::ui::runtime::measure::active(ui.ctx()) && std::mem::take(&mut app.browser.reveal);
         let reveal = if center { app.browser.cursor.clone() } else { back.or(asked.reveal.as_deref()).map(str::to_owned) };
-        // Keep the five view icons easy to hit without increasing the spacing of the file rows.
+        // Keep the view icons easy to hit without increasing the spacing of the file rows.
         Stack::new().theme(ThemeScope::new().density(Size::Comfortable)).show(ui, |ui, _| tabs(app, ui));
 
         // The cursor row as the pass began: a row acted on that is not it puts it on Back's list, and a
         // cursor that moved tells the panel over the footer about its file.
         let before = app.browser.cursor.clone();
         let mut last = before.clone();
+        if app.browser.tab == Tab::Assistant && !asked.focus {
+            assistant_panel(app, ui);
+            return;
+        }
+        if app.browser.tab == Tab::Assistant {
+            app.browser.tab = Tab::All;
+        }
+        if actions::file_system(ui) {
+            let _ = Row::new().gap(Gap::Tight).show(ui, |ui, _| {
+                if IconButton::new(Icon::Plus.id()).label("Add a folder…").automation_key("browser.addFolderButton").show(ui).clicked() {
+                    actions::add_folder(app);
+                }
+                let _ = IconButton::command(Icon::Settings.id(), "options.files")
+                    .label("Manage search folders").automation_key("browser.manageFolders").show(ui);
+            });
+        }
         let tree = build(app);
+        let typed = search_bar(app, ui, &tree, asked.focus);
         if let Some(node) = back.and_then(|key| tree.get(key)) {
             stop_previous(app, node);
         }
@@ -602,7 +621,7 @@ pub(crate) fn show(app: &mut LoopcraftApp, ui: &mut Ui, back: Option<&str>) {
             |ui| visible_rows(app, ui, &tree, reveal, center),
         );
         details(app, ui);
-        let typed = footer(app, ui, &tree, asked.focus);
+
         if let Some(up) = typed.up_down
             && let Some(key) = step(&tree, app.browser.cursor.as_deref(), up)
         {
@@ -620,6 +639,23 @@ pub(crate) fn show(app: &mut LoopcraftApp, ui: &mut Ui, back: Option<&str>) {
             app.browser.about = facts(ui, &tree, app.browser.cursor.as_deref());
         }
     });
+}
+
+/// Opens a separate conversation and lets the user decide whether to share a short project summary.
+fn assistant_panel(app: &LoopcraftApp, ui: &mut Ui) {
+    let project = &app.session.project;
+    Text::new("Assistant").show(ui);
+    Text::new(format!("{:.1} BPM · {} channels · {} patterns", project.tempo, project.channels.len(), project.patterns.len())).show(ui);
+    Text::new("Copy project context, then paste it into ChatGPT to ask for production advice.").show(ui);
+    if craft::ui::contract::clicked(&Button::new("Copy project context").automation_key("browser.assistant.copy").show(ui)) {
+        ui.ctx().copy_text(format!(
+            "Trabajo en LoopCraft. El proyecto tiene {:.1} BPM, {} canales, {} patrones y {} pistas de Playlist. Ayúdame a revisar el arreglo y propón tres cambios concretos. Pregúntame por el género y lo que quiero mejorar.",
+            project.tempo, project.channels.len(), project.patterns.len(), project.tracks.len(),
+        ));
+    }
+    if craft::ui::contract::clicked(&Button::new("Open ChatGPT").automation_key("browser.assistant.open").show(ui)) {
+        request_open(ui.ctx(), OpenRequest::url("https://chatgpt.com/", true));
+    }
 }
 
 #[cfg(test)]

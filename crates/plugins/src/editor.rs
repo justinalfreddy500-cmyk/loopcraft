@@ -57,11 +57,17 @@ mod win32 {
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
     use windows_sys::Win32::Graphics::Gdi::{COLOR_WINDOW, HBRUSH};
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
     use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         AdjustWindowRectEx, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetWindowLongPtrW, IDC_ARROW, LoadCursorW,
         RegisterClassW, SW_HIDE, SW_SHOWNORMAL, SWP_NOMOVE, SWP_NOZORDER, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_CLOSE,
         WNDCLASSW, WS_CAPTION, WS_EX_TOOLWINDOW, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_THICKFRAME,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CallNextHookEx, GA_ROOT, GetAncestor, GetClassNameW, GetForegroundWindow, HHOOK, MSG,
+        PM_REMOVE, PostMessageW, SetWindowsHookExW, UnhookWindowsHookEx, WH_GETMESSAGE, WM_KEYDOWN, WM_NULL,
     };
 
     /// The app's own window, which editor windows belong to.
@@ -71,6 +77,35 @@ mod win32 {
 
     fn wide(text: &str) -> Vec<u16> {
         text.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    /// The plug-in owns a child HWND and may take its own keyboard messages.
+    /// Observe the host UI thread's queue, only for our foreground editor window.
+    unsafe extern "system" fn editor_keys(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
+        if code >= 0 && w == PM_REMOVE as WPARAM && l != 0 {
+            // SAFETY: WH_GETMESSAGE supplies a writable MSG for this call.
+            let message = unsafe { &mut *(l as *mut MSG) };
+            if message.message == WM_KEYDOWN && message.wParam == WPARAM::from(VK_ESCAPE) {
+                // SAFETY: these calls inspect the message's HWND and our registered class.
+                unsafe {
+                    let root = GetAncestor(message.hwnd, GA_ROOT);
+                    if !root.is_null() && root == GetForegroundWindow() {
+                        let mut name = [0u16; CLASS.len()];
+                        let len = GetClassNameW(root, name.as_mut_ptr(), name.len() as i32);
+                        if len as usize == CLASS.len() - 1 && name.as_slice() == CLASS {
+                            // Only the initial keydown closes an editor. Eat its repeats too,
+                            // so holding Escape cannot close another plug-in through this hook.
+                            if message.lParam & (1 << 30) == 0 {
+                                PostMessageW(root, WM_CLOSE, 0, 0);
+                            }
+                            message.message = WM_NULL;
+                        }
+                    }
+                }
+            }
+        }
+        // SAFETY: forward the original hook arguments as required by Windows.
+        unsafe { CallNextHookEx(std::ptr::null_mut(), code, w, l) }
     }
 
     unsafe extern "system" fn proc(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {
@@ -93,6 +128,7 @@ mod win32 {
 
     pub struct Window {
         hwnd: HWND,
+        key_hook: HHOOK,
         closed: Box<AtomicBool>,
         style: u32,
     }
@@ -135,7 +171,8 @@ mod win32 {
                     return Err("Windows would not make a window for the editor".into());
                 }
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, (&raw const *closed) as isize);
-                Ok(Window { hwnd, closed, style })
+                let key_hook = SetWindowsHookExW(WH_GETMESSAGE, Some(editor_keys), std::ptr::null_mut(), GetCurrentThreadId());
+                Ok(Window { hwnd, key_hook, closed, style })
             }
         }
 
@@ -178,6 +215,9 @@ mod win32 {
         fn drop(&mut self) {
             // SAFETY: our own window, taken down once; its user data goes with `closed` after it.
             unsafe {
+                if !self.key_hook.is_null() {
+                    UnhookWindowsHookEx(self.key_hook);
+                }
                 SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
                 DestroyWindow(self.hwnd);
             }

@@ -64,7 +64,7 @@ fn items(node: &Node, favorite: bool, file_system: bool) -> Vec<&'static str> {
     match &node.kind {
         Kind::File(_, kind) => {
             let own: &[&str] = match kind.as_str() {
-                "audio" => &["Preview", "Load into selected channel", "Add as new channel"],
+                "audio" => &["Preview", "Edit sample…", "Load into selected channel", "Add as new channel"],
                 "midi" => &["Preview", "Import"],
                 "soundfont" => &["Add as new channel"],
                 _ => &["Open"],
@@ -74,7 +74,7 @@ fn items(node: &Node, favorite: bool, file_system: bool) -> Vec<&'static str> {
         }
         Kind::Dir { root, .. } => {
             let process: &[&str] = if file_system { &[PROCESS] } else { &[] };
-            [&["Rescan"][..], process, if *root { &["Remove folder"] } else { &[] }].concat()
+            [&["Rescan"][..], process, if *root && file_system { &["Change folder path…", "Remove folder"] } else if *root { &["Remove folder"] } else { &[] }].concat()
         }
         Kind::Run { menu, .. } if node.taggable() => std::iter::once(*menu).filter(|menu| !menu.is_empty()).chain(star.iter().copied()).collect(),
         _ => Vec::new(),
@@ -274,6 +274,12 @@ pub(super) fn file(app: &mut LoopcraftApp, ui: &Ui, path: &str, kind: &str, act:
             app.exec("browser.stopPreview", json!({}));
             crate::payload::open_file(app, path, kind);
         }
+        Act::Menu("Edit sample…") if kind == "audio" => {
+            app.exec("browser.stopPreview", json!({}));
+            if let Some(added) = app.exec("file.importSample", json!({"path": path})) {
+                app.exec("audio.edit", json!({"channel": added["channel"]}));
+            }
+        }
         Act::Menu("Load into selected channel") => {
             app.exec("channel.sample", json!({"path": path}));
         }
@@ -304,6 +310,9 @@ pub(super) fn apply(app: &mut LoopcraftApp, ui: &Ui, node: &Node, act: Act) {
             app.exec(command, params.clone());
         }
         (Kind::Dir { path, .. }, Act::Menu(PROCESS)) => crate::audioedit::process(app, path),
+        (Kind::Dir { path, root: true }, Act::Menu("Change folder path…")) => {
+            app.pick(FileDialog::ExportFolder, Then::Folder("browser.replaceFolder", json!({"old_path": path})));
+        }
         (Kind::Dir { path, .. }, Act::Menu("Remove folder")) => {
             app.exec("browser.removeFolder", json!({"path": path}));
             app.browser.listing.retain(|dir| !under(dir, path));
@@ -336,7 +345,7 @@ pub(super) fn apply(app: &mut LoopcraftApp, ui: &Ui, node: &Node, act: Act) {
 
 /// Asks the host for a folder to add; the answer runs `browser.addFolder` with its path a pass
 /// later.
-fn add_folder(app: &mut LoopcraftApp) {
+pub(super) fn add_folder(app: &mut LoopcraftApp) {
     app.pick(FileDialog::ExportFolder, Then::Run("browser.addFolder", json!({}), false));
 }
 

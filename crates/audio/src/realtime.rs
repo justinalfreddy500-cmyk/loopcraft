@@ -435,6 +435,8 @@ pub struct Snapshot {
     pub lead: LeadIn,
     /// Post-fader block peak per mixer insert (left, right).
     pub peaks: Vec<[f32; 2]>,
+    /// Individual routing peaks after the send gain and latency compensation.
+    pub route_peaks: Vec<f32>,
     /// The last block of the master output, mono, thinned to about 128 points.
     pub scope: Vec<f32>,
     pub load: Load,
@@ -447,6 +449,14 @@ pub struct Snapshot {
     /// Whether the song plays as it is performed, and its lanes, one per playlist track.
     pub performing: bool,
     pub lanes: Vec<Lane>,
+}
+
+impl Snapshot {
+    pub fn route_peak(&self, from: usize, to: usize) -> f32 {
+        let width = loopcraft_project::MAX_INSERTS;
+        if from >= width || to >= width { return 0.0; }
+        self.route_peaks.get(from * width + to).copied().unwrap_or_default()
+    }
 }
 
 impl Renderer {
@@ -619,6 +629,7 @@ impl Renderer {
     /// Forgets the meters' peaks: they are kept by mixer track place, and the tracks were renumbered.
     pub fn forget_peaks(&mut self) {
         self.peaks.iter_mut().chain(self.held.iter_mut()).for_each(|peak| *peak = [0.0; 2]);
+        self.route_peaks.fill(0.0);
     }
 
     /// Copies what the interface shows into `into`, which allocates nothing once its meters, its
@@ -629,6 +640,8 @@ impl Renderer {
         // The meters show the loudest since they were last read, which starts them again.
         into.peaks.clone_from(&self.held);
         self.held.iter_mut().for_each(|held| *held = [0.0; 2]);
+        into.route_peaks.clone_from(&self.route_peaks);
+        self.route_peaks.fill(0.0);
         into.scope.clone_from(&self.scope);
         into.performing = self.performing();
         into.lanes.clone_from(&self.perform.lanes);

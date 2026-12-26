@@ -6,9 +6,10 @@ use craft::time::TimeRange;
 use craft::timeline::ui::stack::{LOCK, MUTE, TrackEvent};
 use craft::timeline::ui::{GroupAction, TrackGroup};
 use craft::timeline::{ActionId, ActionKind, TrackAction, TrackId, TrackInfo, TrackKind};
-use craft::ui::contract::{Props as _, Show as _};
+use craft::ui::contract::{Bind, Props as _, Show as _};
 use craft::ui::display::Divider;
 use craft::ui::menu::{Menu, MenuItem};
+use craft::ui::text::TextField;
 use egui::Ui;
 use loopcraft_project::{Project, TRACK_HEIGHTS};
 use serde_json::{Value, json};
@@ -55,7 +56,8 @@ struct GroupRow {
 /// groups' header rows.
 pub(super) struct TrackRows {
     names: Vec<String>,
-    actions: Vec<[TrackAction<'static>; 2]>,
+    routing: Vec<Option<String>>,
+    actions: Vec<[TrackAction<'static>; 3]>,
     rows: Vec<Row>,
     groups: Vec<GroupRow>,
 }
@@ -85,7 +87,7 @@ impl TrackRows {
                 solo: None,
                 source_patch: None,
                 actions,
-                detail: None,
+                detail: self.routing[i].as_deref(),
                 custom: Some(row.color),
             })
             .collect()
@@ -123,7 +125,20 @@ fn shown_name(project: &Project, track: usize) -> String {
 
 /// The rows of the project's tracks; `armed` is the track armed for recording.
 pub(super) fn rows(project: &Project, armed: Option<usize>) -> TrackRows {
-    let names = (0..project.tracks.len()).map(|i| shown_name(project, i)).collect();
+    let names = project.tracks.iter().enumerate().map(|(i, track)| {
+        let name = shown_name(project, i);
+        match track.insert {
+            Some(insert) => format!("M{insert} · {name}"),
+            None => name,
+        }
+    }).collect();
+    let routing = project.tracks.iter().map(|track| track.insert.and_then(|insert| {
+        project.mixer.get(insert).map(|target| {
+            if insert == 0 { "→ Master".into() }
+            else if target.name.is_empty() { format!("→ Mixer {insert}") }
+            else { format!("→ {insert} {}", target.name) }
+        })
+    })).collect();
     let actions = (0..project.tracks.len())
         .map(|i| {
             [
@@ -139,6 +154,11 @@ pub(super) fn rows(project: &Project, armed: Option<usize>) -> TrackRows {
                 )
                 .on(armed == Some(i))
                 .kind(ActionKind::Record),
+                TrackAction::new(
+                    ActionId::new("routing"),
+                    "loopcraft-mixer",
+                    "Mixer routing: choose this track's audio output or add a normal send",
+                ).on(project.tracks[i].insert.is_some()),
             ]
         })
         .collect();
@@ -166,7 +186,7 @@ pub(super) fn rows(project: &Project, armed: Option<usize>) -> TrackRows {
             Some(GroupRow { id: group.id, name: group.name.clone(), color: group.color, folded: group.folded, muted: group.muted, tracks, overview })
         })
         .collect();
-    TrackRows { names, actions, rows, groups }
+    TrackRows { names, routing, actions, rows, groups }
 }
 
 /// Runs what group `id`'s header row reported: its fold arrow folds or unfolds the group, and its
@@ -210,14 +230,18 @@ pub(super) fn events(app: &mut LoopcraftApp, project: &Project, event: &TrackEve
     }
     height_turn(app, &event.height_steps, track);
     match &event.action {
-        Some((id, rect, _)) if id.0 == "more" => app.playlist.track_menu = Some(TrackMenu { track, at: *rect, colour: false }),
+        Some((id, rect, _)) if id.0 == "more" => app.playlist.track_menu = Some(TrackMenu { track, at: *rect, colour: false, routing: false }),
+        Some((id, rect, _)) if id.0 == "routing" => {
+            app.playlist.routing_search.clear();
+            app.playlist.track_menu = Some(TrackMenu { track, at: *rect, colour: false, routing: true });
+        }
         Some((id, _, false)) if id.0 == "arm" => {
             app.exec("playlist.armTrack", json!({"track": track}));
         }
         _ => {}
     }
     if let Some(rect) = event.label_menu {
-        app.playlist.track_menu = Some(TrackMenu { track, at: rect, colour: true });
+        app.playlist.track_menu = Some(TrackMenu { track, at: rect, colour: true, routing: false });
     }
 }
 
@@ -243,6 +267,88 @@ fn height_turn(app: &mut LoopcraftApp, turn: &EditEvents<(f32, bool)>, track: us
             params["drag"] = json!(key);
         }
         app.exec("playlist.trackHeight", params);
+    }
+}
+
+/// Direct output and parallel sends are separate actions. Meter only the
+/// chosen source/destination route, since the destination may receive others.
+pub(super) fn routing_menu(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project, track: usize) {
+    let Some(row) = project.tracks.get(track) else { return };
+    TextField::search("Find mixer track", Bind::bound(&mut app.playlist.routing_search))
+        .placeholder("Number or name").automation_key("playlist.routing.search").show(ui);
+    let query = app.playlist.routing_search.trim().to_lowercase();
+    let name = |insert| format!("{insert} · {}", crate::mixer::insert_name(&app.session, insert));
+    let matches = |insert| query.is_empty() || name(insert).to_lowercase().contains(&query);
+    let mut action = None;
+    let output = row.insert.map_or_else(|| "Per audio channel".into(), name);
+    Menu::submenu_row_keyed(ui, format!("Output · {output}"), "playlist.routing.chooseOutput", true, None, |ui, _| {
+        if MenuItem::new("Use each audio channel's own route").radio_mark(row.insert.is_none())
+            .automation_key("playlist.routing.output.none").show(ui).ran {
+            action = Some(("playlist.track", json!({"track":track,"insert":null})));
+        }
+        for insert in (0..project.mixer.len()).filter(|&insert| matches(insert)) {
+            if MenuItem::new(name(insert)).radio_mark(row.insert == Some(insert))
+                .automation_key(format!("playlist.routing.output.{insert}")).show(ui).ran {
+                action = Some(("playlist.track", json!({"track":track,"insert":insert})));
+            }
+        }
+    });
+    if let Some(source) = row.insert {
+        let clips_elsewhere = project.clips.iter().filter(|clip| clip.track == track).filter(|clip| {
+            matches!(clip.source, loopcraft_project::ClipSource::Audio { channel } if
+                project.channels.iter().any(|item| item.id == channel && item.insert != source))
+        }).count();
+        if clips_elsewhere > 0 {
+            let _ = MenuItem::heading(format!("Existing audio clips using a different insert: {clips_elsewhere}")).show(ui);
+        }
+        if MenuItem::new("Apply linked output to existing audio clips").automation_key("playlist.routing.applyExisting").show(ui).ran {
+            action = Some(("playlist.routeExistingAudio", json!({"track":track})));
+        }
+        if MenuItem::new(format!("Open {} in Mixer", name(source))).automation_key("playlist.routing.openMixer").show(ui).ran {
+            action = Some(("mixer.select", json!({"insert":source})));
+        }
+        if let Some(bus) = project.mixer.get(source).filter(|_| source != 0) {
+            Divider::horizontal().show(ui);
+            let _ = MenuItem::heading(format!("Sends from {}", name(source))).show(ui);
+            for send in bus.sends.iter().filter(|send| send.level > 0.0) {
+                let peak = app.heard.route_peak(source, send.to);
+                let state = if peak >= 1e-4 { format!("Signal {:+.1} dBFS", 20.0 * peak.log10()) }
+                    else if !project.insert_audible(source) { "Source muted".into() }
+                    else { "No signal".into() };
+                let mode = if send.sidechain { "Sidechain" } else { "Audio" };
+                let gain = 20.0 * send.level.log10();
+                let label = format!("{} · {mode} {gain:+.1} dB · Connected · {state}", name(send.to));
+                let _ = MenuItem::heading(label).automation_key(format!("playlist.routing.signal.{}", send.to)).show(ui);
+                let (meter_area, _) = ui.allocate_exact_size(egui::vec2(192.0, 8.0), egui::Sense::hover());
+                let dbfs = if peak > 0.0 { 20.0 * peak.log10() } else { -60.0 };
+                craft::audio::ui::meter::LevelMeter::new("Send signal", dbfs)
+                    .axis(craft::behavior::Axis::X).range(-60.0..=0.0)
+                    .automation_key(format!("playlist.routing.meter.{}", send.to)).show_at(ui, meter_area);
+                if MenuItem::new(format!("Disconnect {}", name(send.to))).automation_key(format!("playlist.routing.disconnect.{}", send.to)).show(ui).ran {
+                    action = Some(("mixer.send", json!({"insert":source,"to":send.to,"level":0})));
+                }
+            }
+            Menu::submenu_row_keyed(ui, "Add normal send at −12 dB", "playlist.routing.addSend", true, None, |ui, _| {
+                for to in (1..project.mixer.len()).filter(|&to| to != source && matches(to) && !bus.sends.iter().any(|send| send.to == to && send.level > 0.0)) {
+                    if MenuItem::new(name(to)).automation_key(format!("playlist.routing.send.{to}")).show(ui).ran {
+                        action = Some(("mixer.send", json!({"insert":source,"to":to,"level":0.25118864})));
+                    }
+                }
+            });
+        }
+    } else {
+        let _ = MenuItem::heading("Select a mixer insert to add parallel sends").show(ui);
+    }
+    if let Some((command, params)) = action {
+        if let Some(result) = app.exec(command, params) {
+            match command {
+                "mixer.select" => app.show_window(crate::Panel::Mixer),
+                "playlist.routeExistingAudio" => {
+                    app.status = format!("Audio sources routed: {}. Shared sources kept: {}.", result["changed"], result["shared"]);
+                }
+                _ => {}
+            }
+        }
     }
 }
 
@@ -285,6 +391,8 @@ pub(super) fn menu(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project, track
     let menu = format!("playlist.track{track}.menu");
     let on = |key: &str, value: Value| json!({"track": track, key: value});
     let mut rename = false;
+    let mut prepare_voice = false;
+    let mut start_voice = false;
     let mut action: Option<(&'static str, Value)> = None;
     if !colour_only {
         rename = MenuItem::new("Rename…").automation_key(format!("{menu}.rename")).show(ui).ran;
@@ -294,6 +402,10 @@ pub(super) fn menu(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project, track
     }
     if !colour_only {
         let armed = app.session.view.arrange.armed == Some(track);
+        prepare_voice = MenuItem::new("Prepare voice track…").enabled(!row.locked)
+            .automation_key(format!("{menu}.prepareVoice")).show(ui).ran;
+        start_voice = MenuItem::new("Start audio recording here").enabled(armed && !row.locked)
+            .automation_key(format!("{menu}.startVoice")).show(ui).ran;
         // The Mute tool leaves frozen originals alone. Collect the indices only when a command runs.
         let clips = || project.clips.iter().enumerate().filter(|(_, c)| c.track == track && !c.frozen_original()).map(|(i, _)| i);
         let has_clips = clips().next().is_some();
@@ -366,6 +478,10 @@ pub(super) fn menu(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project, track
         // The mixer track audio dropped or recorded on the track plays into: None, then the master
         // and the inserts. (A long list scrolls in the submenu, and reopened it shows the focused row.)
         Menu::submenu_row_keyed(ui, "Mixer track", format!("{menu}.mixer"), true, None, |ui, _| {
+            if MenuItem::new("Route existing audio to the linked insert").enabled(row.insert.is_some())
+                .automation_key(format!("{menu}.mixer.routeExisting")).show(ui).ran {
+                action = Some(("playlist.routeExistingAudio", json!({"track": track})));
+            }
             for at in std::iter::once(None).chain((0..project.mixer.len()).map(Some)) {
                 let (item, label) = match at {
                     Some(at) => (at.to_string(), format!("{at} {}", crate::mixer::insert_name(&app.session, at))),
@@ -381,6 +497,16 @@ pub(super) fn menu(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project, track
         app.ask("Rename track", &shown_name(project, track), "playlist.track", json!({"track": track}));
     }
     if let Some((command, params)) = action {
-        app.exec(command, params);
+        if let Some(result) = app.exec(command, params)
+            && command == "playlist.routeExistingAudio"
+        {
+            app.status = format!("Audio sources routed: {}. Shared sources kept: {}.", result["changed"], result["shared"]);
+        }
+    }
+    if prepare_voice && app.exec("playlist.prepareVoiceTrack", json!({"track": track})).is_some() {
+        app.invoke("options.audio");
+    }
+    if start_voice {
+        app.invoke("tools.recordAudio");
     }
 }

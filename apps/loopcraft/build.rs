@@ -88,6 +88,18 @@ fn main() {
         // The Launcher verifies the PE ProductVersion against the exact feed identity, not FileVersion.
         res.set("ProductVersion", &built_version);
     }
+    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("gnu") {
+        // The GNU linker does not supply the manifest that activates the Windows
+        // Common Controls version which exports TaskDialog and TaskDialogIndirect.
+        res.set_manifest(r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <dependency>
+    <dependentAssembly>
+      <assemblyIdentity type="win32" name="Microsoft.Windows.Common-Controls" version="6.0.0.0" processorArchitecture="*" publicKeyToken="6595b64144ccf1df" language="*" />
+    </dependentAssembly>
+  </dependency>
+</assembly>"#);
+    }
     if let Err(e) = res.compile() {
         if std::env::var_os("LOOPCRAFT_REQUIRE_WINRES").is_some() {
             die(&format!("embedding Windows resources failed: {e}"));

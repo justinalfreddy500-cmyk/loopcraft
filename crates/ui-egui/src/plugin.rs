@@ -14,7 +14,7 @@ use craft::audio::ui::controls::{ParamCell, ParamControl, ParamLayout};
 use craft::behavior::{ColumnWidth, SelectionChange, keyed};
 use craft::theme::Variant;
 use craft::theme::variant::Tone;
-use craft::ui::buttons::Button;
+use craft::ui::buttons::{Button, IconButton};
 use craft::ui::contract::{
     Bind, CollectionEvent, Entry, Gap, LeastWidth, MemoProps, MemoView, Pad, PopupKind, Props as _, Show as _, ShowCollection as _, ShowContainer as _, Sizing,
     Trigger,
@@ -145,8 +145,10 @@ pub(crate) fn editor_body(app: &mut LoopcraftApp, ui: &mut Ui, target: PluginTar
     if let Some(hosted) = plugin.hosted.as_deref() {
         return installed(app, ui, place, &tag, hosted);
     }
+    let fade = open_fade(ui, target);
     // Simultaneous editors have separate measurements even when both open on their first page.
     let _ = widgets::built_apart(|| Stack::new().id_salt(("plugin", target)).gap(Gap::Stack)).show(ui, |ui, _| {
+        ui.multiply_opacity(fade);
         presets(app, ui, place, plugin, &tag);
         display(app, ui, &project, place, plugin, &tag);
         with_env(
@@ -190,7 +192,8 @@ fn editor_parameters(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project, tar
         return parameters(app, ui, project, target, place, plugin, tag);
     }
     let values = plugin.params.get(..plugin.kind.params().len()).unwrap_or(&plugin.params);
-    let menu_pass = crate::widgets::menu_or_modal_open(ui.ctx()).then(|| ui.ctx().cumulative_pass_nr());
+    // A fading window is painted afresh each pass, or the memo would keep a faint picture.
+    let menu_pass = (crate::widgets::menu_or_modal_open(ui.ctx()) || ui.opacity() < 1.0).then(|| ui.ctx().cumulative_pass_nr());
     let inputs = ParameterInputs { tag, kind: plugin.kind.id(), values, menu_pass, editor: (app, project, target, place, plugin) };
     MemoView::new(("plugin.parameters", target), inputs, |inputs, ui| {
         let (app, project, target, place, plugin) = &mut inputs.editor;
@@ -262,17 +265,38 @@ fn presets(app: &mut LoopcraftApp, ui: &mut Ui, place: Place, plugin: &Plugin, t
     let factory: Vec<&'static str> = loopcraft_engine::presets::of(kind).map(|preset| preset.name).collect();
     let count = factory.len() + userpresets::of(kind).len();
     // The entire bar opens the menu, including its caption. Its centre follows the centre of the plot below.
-    let value = format!("{count} to choose from");
-    let opener = Button::new("Presets")
-        .painted(format!("PRESETS  {value}"))
-        .value(value)
-        .align(HAlign::Start)
-        .trailing_icon(Icon::Down.id())
-        .sizing(Sizing::FillWidth)
-        .automation_key(format!("{tag}.presets"))
-        .popup(PopupKind::Menu)
-        .tooltip("Presets: click to choose one, or to save these settings as your own")
-        .show(ui);
+    let current = loopcraft_engine::presets::current(plugin);
+    let value = current.map_or_else(|| format!("{count} to choose from"), str::to_string);
+    // The arrows step through the factory presets without opening the menu; the two are alike in
+    // width, so the bar's centre stays put.
+    let at = current.and_then(|name| factory.iter().position(|n| *n == name));
+    let mut step = None::<String>;
+    let opener = widgets::built_apart(|| Row::new().fill_width().align(RowAlign::Center))
+        .show(ui, |ui, _| {
+            if !factory.is_empty() {
+                let back = IconButton::new(Icon::Left.id()).label("Previous preset").tooltip("Previous preset").automation_key(format!("{tag}.presets.prev"));
+                if back.show(ui).clicked() {
+                    let i = at.map_or(factory.len(), |i| if i == 0 { factory.len() } else { i });
+                    step = factory.get(i - 1).map(|n| n.to_string());
+                }
+                let next = IconButton::new(Icon::Right.id()).label("Next preset").tooltip("Next preset").automation_key(format!("{tag}.presets.next"));
+                if next.show(ui).clicked() {
+                    step = factory.get(at.map_or(0, |i| (i + 1) % factory.len())).map(|n| n.to_string());
+                }
+            }
+            Button::new("Presets")
+                .painted(format!("PRESET  {value}"))
+                .value(value.clone())
+                .align(HAlign::Start)
+                .trailing_icon(Icon::Down.id())
+                .sizing(Sizing::FillWidth)
+                .automation_key(format!("{tag}.presets"))
+                .popup(PopupKind::Menu)
+                .tooltip("Presets: click to choose one, or to save these settings as your own")
+                .show(ui)
+        })
+        .inner;
+    let Some(opener) = opener else { return };
     // What was picked: a preset to load, or one of the user's to rename or delete, or to save one.
     let (mut chosen, mut renamed, mut deleted, mut save) = (None::<String>, None::<String>, None::<String>, false);
     let menu = format!("{tag}.presets.menu");
@@ -306,7 +330,7 @@ fn presets(app: &mut LoopcraftApp, ui: &mut Ui, place: Place, plugin: &Plugin, t
         save |= MenuItem::new("Save preset…").automation_key(format!("{menu}.save")).show(ui).ran;
     });
     let (_, here) = param_command(place);
-    if let Some(name) = chosen {
+    if let Some(name) = chosen.or(step) {
         let mut params = here.clone();
         params["name"] = json!(name);
         app.exec("preset.apply", params);
@@ -469,12 +493,53 @@ fn parameters(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project, target: Pl
     // The preset bar, meters and channel summary fill the width this row measures. Even an effect
     // with one dial needs a dialog's room for the readings above it.
     let least = LeastWidth::Dialog.points(&Env::of(ui).tokens);
+    let fade = page_fade(ui, target, page);
     let _ = widgets::built_apart(|| Row::new().least_points(least).align(RowAlign::Center).gap(Gap::Section)).show(ui, |ui, _| {
+        ui.multiply_opacity(fade);
         knob_grid(app, ui, project, (place, plugin, tag), named, &shown, &cells, used);
         if !pages.is_empty() {
             plots::envelope(app, ui, place, plugin, tag);
         }
     });
+}
+
+/// How long a plugin window or page takes to ease in.
+const FADE_SECONDS: f64 = 0.16;
+
+/// How solid a plugin window is drawn: one just opened eases in.
+fn open_fade(ui: &Ui, target: PluginTarget) -> f32 {
+    let id = egui::Id::new(("plugin.open", target));
+    let (now, frame) = (ui.input(|i| i.time), ui.ctx().cumulative_frame_nr());
+    let since = match ui.data(|d| d.get_temp::<(u64, f64)>(id)) {
+        // Drawn last frame: still the same window.
+        Some((seen, since)) if frame <= seen + 1 => since,
+        _ => now,
+    };
+    ui.data_mut(|d| d.insert_temp(id, (frame, since)));
+    eased(ui, now - since)
+}
+
+/// How solid something is drawn `age` seconds after it appeared, unless motion is reduced.
+fn eased(ui: &Ui, age: f64) -> f32 {
+    let t = (age / FADE_SECONDS).clamp(0.0, 1.0) as f32;
+    if t >= 1.0 || Env::of(ui).motion.mode != craft::behavior::MotionMode::Full {
+        return 1.0;
+    }
+    ui.ctx().request_repaint();
+    // Quick out of the dark, slow into place.
+    0.25 + 0.75 * (1.0 - (1.0 - t).powi(3))
+}
+
+/// How solid the cells of `page` are drawn: a page just picked eases in.
+fn page_fade(ui: &Ui, target: PluginTarget, page: usize) -> f32 {
+    let id = egui::Id::new(("plugin.fade", target));
+    let now = ui.input(|i| i.time);
+    let held = ui.data(|d| d.get_temp::<(usize, f64)>(id));
+    // A window just opened shows its page at once.
+    let (shown, since) = held.unwrap_or((page, now - FADE_SECONDS));
+    let since = if shown == page { since } else { now };
+    ui.data_mut(|d| d.insert_temp(id, (page, since)));
+    eased(ui, now - since)
 }
 
 /// Dials and choice buttons share the same top line. A dial's value below its caption

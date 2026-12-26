@@ -333,7 +333,7 @@ fn a_fine_dial_edit_can_move_and_report_less_than_one_percent() {
     let send = "mixer.2.send";
     rig.send("ui.focus", json!({"id": send}));
     let off = rig.value(send);
-    assert_eq!(off.as_deref(), Some("0%"));
+    assert_eq!(off.as_deref(), Some("-inf dB"));
     press(&mut rig, Modifiers::ALT, Key::Plus);
     assert!(rig.app().session.project.mixer[1].sends.iter().any(|s| s.to == 2 && s.level > 0.0 && s.level < step));
     assert_ne!(rig.value(send), off);

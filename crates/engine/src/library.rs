@@ -15,6 +15,7 @@ use crate::{Error, Result, Session, autosave, presets};
 
 pub const COMMANDS: &[Command] = &[
     cmd("browser.addFolder", "Add folder to browser", "", "", "path", add_folder),
+    cmd("browser.replaceFolder", "Change a browser folder path", "", "", "old_path, path", replace_folder),
     cmd("browser.removeFolder", "Remove folder from browser", "", "", "path", remove_folder),
     cmd("browser.folders", "List browser folders", "", "", "", |_, _| Ok(json!(folders()))),
     cmd("browser.list", "List a folder", "", "", "path", list),
@@ -147,6 +148,25 @@ fn add_folder(_: &mut Session, p: &Value) -> Result<Value> {
     }
     if !folders().iter().any(|f| f == path) {
         edit(|l| keep(&mut l.folders, path, true))?;
+    }
+    Ok(json!(folders()))
+}
+
+/// Changes one library reference without moving or deleting any files.
+fn replace_folder(_: &mut Session, p: &Value) -> Result<Value> {
+    let old_path = text(p, "old_path").ok_or_else(|| Error::BadParam("'old_path' is required".into()))?;
+    let path = path_of(p)?;
+    let folders_before = folders();
+    let index = folders_before.iter().position(|folder| folder == old_path)
+        .ok_or_else(|| Error::NotFound(format!("browser folder {old_path}")))?;
+    if !Path::new(path).is_dir() {
+        return Err(Error::NotFound(format!("folder {path}")));
+    }
+    if path != old_path {
+        if folders_before.iter().any(|folder| folder == path) {
+            return Err(Error::BadParam("That folder is already in the browser".into()));
+        }
+        edit(|library| library.folders[index] = path.to_owned())?;
     }
     Ok(json!(folders()))
 }
@@ -382,7 +402,15 @@ mod tests {
 
         assert!(s.execute("browser.addFolder", &json!({"path": path})).unwrap().as_array().unwrap().iter().any(|f| f == path));
         assert!(folders().iter().any(|f| f == path));
-        assert!(!s.execute("browser.removeFolder", &json!({"path": path})).unwrap().as_array().unwrap().iter().any(|f| f == path));
+        let drums = dir.join("Drums");
+        let drums = drums.to_str().unwrap();
+        let missing = dir.join("nope");
+        assert!(s.execute("browser.replaceFolder", &json!({"old_path": path, "path": missing})).is_err());
+        assert!(folders().iter().any(|f| f == path));
+        s.execute("browser.replaceFolder", &json!({"old_path": path, "path": drums})).unwrap();
+        assert!(folders().iter().any(|f| f == drums) && !folders().iter().any(|f| f == path));
+        assert!(dir.join("b tone.wav").is_file(), "changing the search path leaves the samples where they were");
+        assert!(!s.execute("browser.removeFolder", &json!({"path": drums})).unwrap().as_array().unwrap().iter().any(|f| f == drums));
         for (id, bad) in [
             ("browser.addFolder", json!({"path": dir.join("nope").to_str().unwrap()})),
             ("browser.list", json!({"path": dir.join("nope").to_str().unwrap()})),

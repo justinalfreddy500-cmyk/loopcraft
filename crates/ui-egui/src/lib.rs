@@ -211,6 +211,12 @@ pub trait PluginHost {
     /// Shows the editor of the copy `handle`, its window titled `title`.
     fn open_editor(&mut self, handle: u64, title: &str) -> Result<(), String>;
     fn editor_open(&self, handle: u64) -> bool;
+    /// The most recently shown native editor that is still open.
+    fn recent_editor(&self) -> Option<u64> {
+        None
+    }
+    /// Closes only the native editor. Its plug-in stays loaded in the project.
+    fn close_editor(&mut self, _handle: u64) {}
     /// What stopped the copy `handle`, when its code crashed.
     fn stopped(&self, handle: u64) -> Option<String>;
 }
@@ -811,7 +817,9 @@ impl LoopcraftApp {
             if self.session.typing_keyboard {
                 let ctx = ctx.clone();
                 commands = commands.played_keys(PlayedKeys::new(move |key, physical| {
-                    typing_note(key, physical).is_some() && !Key::from_egui(key).is_some_and(|key| binds_scoped(&ctx, &Chord::plain(key)))
+                    // The editors' tool letters stay notes, as in FL Studio: Shift picks the tool.
+                    let tool_letter = matches!(key, egui::Key::P | egui::Key::B | egui::Key::D | egui::Key::T | egui::Key::C | egui::Key::E);
+                    typing_note(key, physical).is_some() && (tool_letter || !Key::from_egui(key).is_some_and(|key| binds_scoped(&ctx, &Chord::plain(key))))
                 }));
             }
             FrameInput::new(theme::root_env(&prefs, RootEnv::new())).commands(commands).host(self.host.clone())
@@ -1466,7 +1474,7 @@ impl LoopcraftApp {
             if rows.is_empty() {
                 rows.push(self.session.channel);
                 // Keys snapped onto a common pitch on the focused row share that pitch.
-                if self.session.view.piano.snap_midi {
+                if self.session.view.piano.snap_midi || self.session.view.piano.scale_lock {
                     input = None;
                 }
             }

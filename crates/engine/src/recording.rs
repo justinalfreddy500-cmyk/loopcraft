@@ -77,6 +77,22 @@ pub const COMMANDS: &[Command] = &[
         arm_track,
     )),
     cmd(
+        "playlist.prepareVoiceTrack",
+        "Prepare voice track",
+        "",
+        "",
+        "track (arm for audio and link to a named mixer insert, creating one if needed)",
+        prepare_voice_track,
+    ),
+    cmd(
+        "playlist.routeExistingAudio",
+        "Route existing audio clips",
+        "",
+        "",
+        "track (use its linked mixer insert; skip sources shared with other tracks, arrangements or patterns)",
+        route_existing_audio,
+    ),
+    cmd(
         "playlist.useTake",
         "Use this take",
         "",
@@ -395,6 +411,52 @@ fn arm_track(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"armed": s.view.arrange.armed}))
 }
 
+fn prepare_voice_track(s: &mut Session, p: &Value) -> Result<Value> {
+    let track = crate::arrange::track_at(s, p)?;
+    let row = &s.project.tracks[track];
+    if row.locked {
+        return Err(Error::BadParam("Unlock this track before recording onto it".into()));
+    }
+    let name = if row.name.trim().is_empty() { format!("Voice {}", track + 1) } else { row.name.clone() };
+    let insert = if let Some(insert) = row.insert {
+        insert
+    } else {
+        let insert = s.project.mixer.len();
+        crate::bounce::sub(s, "mixer.addInsert", &json!({}))?;
+        crate::bounce::sub(s, "mixer.set", &json!({"insert": insert, "name": name}))?;
+        insert
+    };
+    crate::bounce::sub(s, "playlist.track", &json!({"track": track, "insert": insert, "name": name}))?;
+    arm_track(s, &json!({"track": track, "on": true}))?;
+    s.record_audio = true;
+    Ok(json!({"track": track, "insert": insert, "recordAudio": true}))
+}
+
+fn route_existing_audio(s: &mut Session, p: &Value) -> Result<Value> {
+    let track = crate::arrange::track_at(s, p)?;
+    let insert = s.project.tracks[track].insert.ok_or_else(|| Error::BadParam("Link the track to a mixer insert first".into()))?;
+    let source = |clip: &loopcraft_project::Clip| match clip.source {
+        ClipSource::Audio { channel } => Some(channel),
+        _ => None,
+    };
+    let ids: std::collections::BTreeSet<u32> = s.project.clips.iter().filter(|clip| clip.track == track).filter_map(source).collect();
+    let shared: std::collections::HashSet<u32> = s.project.clips.iter().filter(|clip| clip.track != track)
+        .chain(s.project.arrangements.iter().flat_map(|arrangement| &arrangement.clips))
+        .filter_map(source)
+        .chain(s.project.patterns.iter().flat_map(|pattern| pattern.notes.iter()).filter(|(_, notes)| !notes.is_empty()).map(|(&id, _)| id))
+        .collect();
+    let changed: Vec<_> = s.project.channels.iter().enumerate()
+        .filter(|(_, channel)| ids.contains(&channel.id) && !shared.contains(&channel.id) && channel.insert != insert)
+        .map(|(index, _)| index).collect();
+    if !changed.is_empty() {
+        let project = s.edit();
+        for &index in &changed {
+            project.channels[index].insert = insert;
+        }
+    }
+    Ok(json!({"insert": insert, "changed": changed.len(), "shared": ids.iter().filter(|id| shared.contains(id)).count()}))
+}
+
 /// Makes one take of a group the one that plays: `clip` itself, or with `step` the take after
 /// (1) or before (-1) the one that plays now. It takes the last of the group's places, so the
 /// playlist draws it over the others; `alone`, the others go and it is a clip like any other.
@@ -519,7 +581,8 @@ impl Session {
             None => format!("Track {}", track + 1),
         });
         let track = armed.unwrap_or_else(|| free_track(&self.project));
-        let insert = armed.and_then(|track| lone_insert(&self.project, track));
+        let insert = self.project.tracks.get(track).and_then(|target| target.insert)
+            .or_else(|| armed.and_then(|track| lone_insert(&self.project, track)));
         let group = if passes.len() > 1 { crate::workspace::free_group(&self.project.clips.iter().map(|c| c.group).collect()) } else { 0 };
         let (last, mut out, mut clips, mut step) = (passes.len() - 1, Value::Null, Vec::new(), String::new());
         for (n, pass) in passes.into_iter().enumerate() {
@@ -821,7 +884,7 @@ mod tests {
         s.execute("playlist.track", &json!({"track": track, "insert": 3})).unwrap();
         let take = s.commit_take(sine(4800), 0, &Take::default()).unwrap();
         assert_eq!(take["track"], track);
-        assert_eq!(s.project.channels[take["channel"].as_u64().unwrap() as usize].insert, 0);
+        assert_eq!(s.project.channels[take["channel"].as_u64().unwrap() as usize].insert, 3);
         let drop = s.execute("record.import", &json!({"path": take["path"], "track": track})).unwrap();
         assert_eq!(s.project.channels[drop["channel"].as_u64().unwrap() as usize].insert, 3);
         std::fs::remove_dir_all(dir).unwrap();
@@ -1020,18 +1083,19 @@ mod tests {
         // An unnamed track gives the take the name it shows.
         let out = s.commit_take(sine(4800), 96, &Take::default()).unwrap();
         assert_eq!((out["track"].as_u64(), s.project.channels.last().unwrap().name.as_str()), (Some(2), "Track 3 take 1"));
-        // Named, and with what it holds playing into mixer track 3, the next take follows both.
+        // The explicit link wins even when the track's older audio has another route.
         s.execute("playlist.track", &json!({"track": 2, "name": " Lead/Vox ", "insert": 5})).unwrap();
         let first = s.project.channels.len() - 1;
         s.execute("channel.set", &json!({"channel": first, "insert": 3})).unwrap();
         s.commit_take(sine(4800), 480, &Take::default()).unwrap();
         let (ch, clip) = (s.project.channels.last().unwrap(), s.project.clips.last().unwrap());
-        assert_eq!((ch.name.as_str(), ch.insert, clip.track, clip.start), ("Lead_Vox take 1", 3, 2, 480));
+        assert_eq!((ch.name.as_str(), ch.insert, clip.track, clip.start), ("Lead_Vox take 1", 5, 2, 480));
         assert!(dir.join("recordings").join("Lead_Vox take 1.wav").exists());
-        // Two mixer tracks under one playlist track: neither is the track's, and the take keeps its own.
+        // With the link removed, conflicting routes leave the next take on its default route.
+        s.execute("playlist.track", &json!({"track": 2, "insert": null})).unwrap();
         s.execute("channel.set", &json!({"channel": first, "insert": 7})).unwrap();
         s.commit_take(sine(4800), 960, &Take::default()).unwrap();
-        assert!(![3, 7].contains(&s.project.channels.last().unwrap().insert));
+        assert!(![5, 7].contains(&s.project.channels.last().unwrap().insert));
 
         // One track at a time; the light goes off the way it went on; a locked track cannot be armed.
         assert_eq!(arm(&mut s, json!({"track": 4})).unwrap()["armed"], 4);

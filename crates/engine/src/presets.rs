@@ -615,6 +615,19 @@ pub fn of(kind: PluginKind) -> impl Iterator<Item = &'static Preset> {
     FACTORY.iter().filter(move |p| p.kind == kind)
 }
 
+/// The factory preset the plugin's settings are exactly at, if any: a turned knob leaves it.
+pub fn current(plugin: &Plugin) -> Option<&'static str> {
+    let params = plugin.kind.params();
+    of(plugin.kind)
+        .find(|preset| {
+            params.iter().enumerate().all(|(i, d)| {
+                let wanted = preset.params.iter().find(|(id, _)| *id == d.id).map_or(d.default, |(_, v)| v.clamp(d.min, d.max));
+                (plugin.get(i) - wanted).abs() < 1e-4
+            })
+        })
+        .map(|preset| preset.name)
+}
+
 /// The Parametric EQ's summed response at `sample_rate`: gain in dB by frequency, for drawing
 /// its curve. It is here because presets are where the UI already meets plugin maths.
 pub fn eq_response(plugin: &Plugin, sample_rate: f32) -> impl Fn(f32) -> f32 {

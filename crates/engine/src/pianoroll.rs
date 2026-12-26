@@ -29,7 +29,8 @@ macro_rules! addressed {
 pub const PIANO_ROLL: &str = "pianoRoll";
 
 pub const COMMANDS: &[Command] = &[
-    cmd("piano.scale", "Piano roll scale", "", "", "scale? (scale name or off), root? (0–11), draw?, midi?, typing? (snap to scale)", set_scale),
+    cmd("piano.scale", "Piano roll scale", "", "", "scale? (scale name or off), root? (0–11), draw?, midi?, typing?, lock? (snap edits and input)", set_scale),
+    cmd("piano.detectKey", "Detect MIDI key", "", "", addressed!(""), detect_key),
     cmd("piano.snap", "Piano roll snap", "", "", crate::arrange::SNAP_PARAMS, |s, p| crate::arrange::set_snap(&mut s.view.piano.snap, p)),
     cmd(
         "note.quantize",
@@ -199,7 +200,7 @@ pub const COMMANDS: &[Command] = &[
             "note.selectColor",
             "Select by color",
             "",
-            "Shift+C",
+            "Ctrl+Shift+C",
             "channel?, pattern?, color (0–15): the indexes of the notes in that colour group",
             select_color,
         ),
@@ -552,8 +553,14 @@ fn stamp(s: &mut Session, p: &Value) -> Result<Value> {
     let mut root = Note::default();
     apply_note(p, &mut root)?;
     let chords = || CHORDS.iter().map(|c| c.0).collect::<Vec<_>>().join(", ");
-    let made = stamped(text(p, "kind").unwrap_or_default(), text(p, "scale").unwrap_or("major"), &root)
+    let mut made = stamped(text(p, "kind").unwrap_or_default(), text(p, "scale").unwrap_or("major"), &root)
         .ok_or_else(|| bad(format!("'kind' must be \"{STAMP_RUN}\" (with 'scale' as note.scale's kind) or one of: {}", chords())))?;
+    if s.view.piano.scale_lock {
+        for note in &mut made {
+            note.key = s.view.piano.locked_pitch(note.key);
+        }
+        made.dedup_by_key(|note| (note.key, note.start));
+    }
     let notes = notes_mut(s, p)?;
     let from = notes.len();
     notes.extend(made);
@@ -1154,9 +1161,51 @@ fn set_scale(s: &mut Session, p: &Value) -> Result<Value> {
         on_or_off(p, "midi")?.unwrap_or(piano.snap_midi),
         on_or_off(p, "typing")?.unwrap_or(piano.snap_typing),
     );
+    let lock = on_or_off(p, "lock")?.unwrap_or(piano.scale_lock);
     (piano.root, piano.scale) = (root as u8, scale.to_owned());
+    if lock && piano.scale.is_empty() && p.get("scale").is_none() {
+        piano.scale = "major".into();
+    }
+    piano.scale_lock = lock && !piano.scale.is_empty();
     (piano.snap_to_scale, piano.snap_midi, piano.snap_typing) = switches;
     Ok(json!(piano))
+}
+
+/// Estimates a major/minor key from the selected or active-channel MIDI notes. On a close
+/// result (including many relative major/minor pairs), leave the user's key as it was.
+fn detect_key(s: &mut Session, p: &Value) -> Result<Value> {
+    let (channel, pattern) = (index(p, "channel", s.channel)?, index(p, "pattern", s.pattern)?);
+    let id = s.project.channels.get(channel).ok_or_else(|| missing("channel", channel))?.id;
+    let pattern = s.project.patterns.get(pattern).ok_or_else(|| missing("pattern", pattern))?;
+    let notes = pattern.notes.get(&id).map_or(&[][..], Vec::as_slice);
+    let mut weight = [0.0; 12];
+    for i in crate::commands::note_indexes(p, notes.len())? {
+        let note = &notes[i];
+        if !note.muted && !note.slide {
+            weight[usize::from(note.key % 12)] += f64::from(note.len.max(1)).sqrt();
+        }
+    }
+    if weight.iter().filter(|&&w| w > 0.0).count() < 4 {
+        return Ok(json!({"detected":false,"reason":"notenough"}));
+    }
+    let total: f64 = weight.iter().sum();
+    let mut candidates = Vec::with_capacity(24);
+    for (name, tones) in SCALES.iter().copied().filter(|(name, _)| matches!(*name, "major" | "minor")) {
+        for root in 0..12 {
+            let tone = |offset: u8| weight[usize::from((root + offset) % 12)];
+            let covered = tones.iter().map(|&offset| tone(offset)).sum::<f64>() / total;
+            let score = covered + (0.45 * tone(0) + 0.18 * tone(7) + 0.12 * tone(tones[2])) / total;
+            candidates.push((score, covered, root, name));
+        }
+    }
+    candidates.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let (score, covered, root, name) = candidates[0];
+    if covered < 0.8 || score - candidates[1].0 < 0.035 {
+        return Ok(json!({"detected":false,"reason":"ambiguous"}));
+    }
+    s.view.piano.root = root;
+    s.view.piano.scale = name.into();
+    Ok(json!({"detected":true,"root":root,"scale":name}))
 }
 
 /// A physical keyboard, or a note control on screen. MIDI channels are zero-based. Only the
@@ -1220,9 +1269,10 @@ impl InputKeys {
             return None;
         }
         let snap = match source {
-            InputSource::Typing => piano.snap_typing,
-            InputSource::Midi(..) => piano.snap_midi,
-            InputSource::Touch | InputSource::Pad => false,
+            InputSource::Typing => piano.scale_lock || piano.snap_typing,
+            InputSource::Midi(..) => piano.scale_lock || piano.snap_midi,
+            InputSource::Touch => piano.scale_lock,
+            InputSource::Pad => false,
         };
         let note = piano.highlighted().filter(|_| snap).map_or(key, |(_, tones)| nearest_in_scale(key, piano.root, tones));
         let sounding = self.0.iter().any(|k| k.2 == note);
@@ -1248,6 +1298,8 @@ pub struct State {
     pub snap_midi: bool,
     /// Notes played on the typing keyboard sound and record on the highlighted scale.
     pub snap_typing: bool,
+    /// Snap editing and keyboard input together, without modifying the independent switches.
+    pub scale_lock: bool,
     /// Ghost notes cannot be grabbed. Unlocked, a click on one edits its channel.
     pub ghost_lock: bool,
     /// Notes are filled by how hard they are played.
@@ -1286,6 +1338,7 @@ impl Default for State {
             snap_to_scale: false,
             snap_midi: false,
             snap_typing: false,
+            scale_lock: false,
             ghost_lock: true,
             velocity_shade: true,
             key_height: 13.0,
@@ -1308,6 +1361,10 @@ impl State {
     /// The highlighted scale as its name and tones; `None` when off.
     pub fn highlighted(&self) -> Option<(&'static str, &'static [u8])> {
         SCALES.iter().find(|scale| scale.0 == self.scale).copied()
+    }
+
+    pub fn locked_pitch(&self, key: u8) -> u8 {
+        self.highlighted().filter(|_| self.scale_lock).map_or(key, |(_, tones)| nearest_in_scale(key, self.root, tones))
     }
 }
 
@@ -1806,6 +1863,22 @@ mod tests {
         assert_eq!(notes(&s), [(96, 24, 60), (24, 48, 64), (0, 24, 67)]);
         run(&mut s, "note.flip", json!({"axis": "pitch"}));
         assert_eq!(notes(&s), [(96, 24, 67), (24, 48, 63), (0, 24, 60)]);
+    }
+
+    #[test]
+    fn scale_lock_shares_snapped_inputs_and_releases_the_original_pitch() {
+        let mut piano = State { scale_lock: true, scale: "major".into(), ..State::default() };
+        let mut held = InputKeys::default();
+        let midi = InputSource::Midi("test".into(), 0);
+        let snapped = piano.locked_pitch(61);
+        assert_ne!(snapped, 61);
+        assert_eq!(held.event(&piano, InputSource::Typing, 61, true), Some(snapped));
+        assert_eq!(held.event(&piano, midi.clone(), snapped, true), None);
+        piano.root = 1;
+        assert_eq!(held.event(&piano, InputSource::Typing, 61, false), None);
+        assert_eq!(held.event(&piano, midi, snapped, false), Some(snapped));
+        assert_eq!(held.event(&piano, InputSource::Pad, 60, true), Some(60));
+        assert_eq!(held.event(&piano, InputSource::Pad, 60, false), Some(60));
     }
 
     #[test]

@@ -517,22 +517,24 @@ pub use loopcraft_project::CLIP_GAIN_DB;
 const ROUTED: usize = usize::MAX;
 
 /// Adds `src` into `dst` at `gain`: as it is, or as it was the length of `hold` ago (see [`pdc`]).
-fn add_scaled(dst: &mut [Vec<f32>; 2], src: &[Vec<f32>; 2], gain: f32, hold: Option<&mut Hold>) {
+fn add_scaled(dst: &mut [Vec<f32>; 2], src: &[Vec<f32>; 2], gain: f32, hold: Option<&mut Hold>) -> f32 {
     if let Some(hold) = hold {
         return hold.add(dst, src, gain);
     }
+    let mut peak = 0.0_f32;
     for (d, s) in dst.iter_mut().zip(src) {
         for (d, s) in d.iter_mut().zip(s) {
-            *d += s * gain;
+            let sent = s * gain;
+            *d += sent;
+            peak = peak.max(sent.abs());
         }
     }
+    peak
 }
 
 /// Adds insert `from`'s block into insert `to`'s; stale or equal indexes do nothing.
-fn mix_into(bufs: &mut [[Vec<f32>; 2]], from: usize, to: usize, gain: f32, hold: Option<&mut Hold>) {
-    if let Ok([src, dst]) = bufs.get_disjoint_mut([from, to]) {
-        add_scaled(dst, src, gain, hold);
-    }
+fn mix_into(bufs: &mut [[Vec<f32>; 2]], from: usize, to: usize, gain: f32, hold: Option<&mut Hold>) -> f32 {
+    bufs.get_disjoint_mut([from, to]).map_or(0.0, |[src, dst]| add_scaled(dst, src, gain, hold))
 }
 
 /// A discontinuity in armed song playback, in song ticks.
@@ -622,6 +624,8 @@ pub struct Renderer {
     /// The highest of those since the interface last read them ([`Renderer::snapshot`]): a hit that
     /// falls between two frames still reaches the meters and their peak hold.
     held: Vec<[f32; 2]>,
+    /// Peak delivered per source/destination pair since the last UI snapshot.
+    route_peaks: Vec<f32>,
     /// The last block of the master output, mono, thinned to about `SCOPE` points (for a scope).
     pub scope: Vec<f32>,
     /// Click on every beat while playing (higher on the bar).
@@ -876,6 +880,7 @@ impl Renderer {
             mix: Scratch::default(),
             peaks: Vec::new(),
             held: Vec::new(),
+            route_peaks: vec![0.0; loopcraft_project::MAX_INSERTS.pow(2)],
             scope: Vec::with_capacity(SCOPE),
             metronome: false,
             metronome_track: None,
@@ -3122,9 +3127,12 @@ impl Renderer {
             for (place, s) in sends(i) {
                 let Some(n) = waiting.get_mut(s.to).filter(|n| **n != ROUTED) else { continue };
                 let hold = self.pdc.send(i, place);
-                match (s.sidechain, bufs.get(i), keys.get_mut(s.to)) {
+                let sent = match (s.sidechain, bufs.get(i), keys.get_mut(s.to)) {
                     (true, Some(src), Some(key)) => add_scaled(key, src, s.level.min(1.0), hold),
                     _ => mix_into(bufs, i, s.to, s.level.min(1.0), hold),
+                };
+                if let Some(peak) = self.route_peaks.get_mut(i * loopcraft_project::MAX_INSERTS + s.to) {
+                    *peak = peak.max(sent);
                 }
                 *n = n.saturating_sub(1);
                 if *n == 0 {
@@ -3133,7 +3141,10 @@ impl Renderer {
                 }
             }
             if mixer.get(i).is_some_and(|ins| ins.to_master) {
-                mix_into(bufs, i, 0, 1.0, self.pdc.master.get_mut(i).and_then(Hold::on));
+                let sent = mix_into(bufs, i, 0, 1.0, self.pdc.master.get_mut(i).and_then(Hold::on));
+                if let Some(peak) = self.route_peaks.get_mut(i * loopcraft_project::MAX_INSERTS) {
+                    *peak = peak.max(sent);
+                }
             }
         }
         let Some(master) = bufs.first_mut() else { return unstaged };

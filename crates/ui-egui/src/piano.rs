@@ -73,7 +73,7 @@ const TOOLS: [(Tool, &str, &str); 6] = [
     (Tool::Paint, "paint", "Paint: drag to lay down a run of notes on the snap grid"),
     (Tool::Delete, "delete", "Delete: click or drag over notes to remove them"),
     (Tool::Mute, "mute", "Mute: click a note to silence it or bring it back"),
-    (Tool::Select, "select", "Select: drag a box around notes, click one to pick it"),
+    (Tool::Select, "select", "Select: Ctrl-click toggles a note. Ctrl-drag draws a selection box."),
     (Tool::Slice, "slice", "Slice: click a note to cut it in two, or drag up or down across notes to cut them all"),
 ];
 
@@ -123,22 +123,53 @@ enum PianoCommand {
     BarRight,
     #[command(label = "Invert selection", default = "Cmd+I")]
     Invert,
+    #[command(label = "Duplicate notes ahead", default = "Cmd+B")]
+    Duplicate,
+    #[command(label = "Zoom to note selection", default = "Shift+5")]
+    ZoomSelection,
     #[command(label = "Quantize", default = "Cmd+Q")]
     Quantize,
+    #[command(label = "Quantize settings…", default = "Cmd+Shift+Q", default = "Alt+Q")]
+    QuantizeSettings,
+    #[command(label = "Humanize…", default = "Cmd+Alt+H")]
+    Humanize,
     #[command(label = "Legato", default = "Cmd+L")]
     Legato,
     #[command(label = "Chop", default = "Cmd+U")]
     Chop,
+    #[command(label = "Arpeggiate…", default = "Alt+A")]
+    Arpeggiate,
+    #[command(label = "Chop settings…", default = "Cmd+Shift+U", default = "Alt+U")]
+    ChopSettings,
     #[command(label = "Randomize…", default = "Alt+R")]
     Randomize,
     #[command(label = "Claw…", default = "Alt+W")]
     Claw,
     #[command(label = "Flam…", default = "Alt+F")]
     Flam,
+    // The tools on FL Studio's letters: bare while the typing keyboard is off, with Shift always.
+    #[command(label = "Draw tool", default = "P", default = "Shift+P")]
+    ToolDraw,
+    #[command(label = "Paint tool", default = "B", default = "Shift+B")]
+    ToolPaint,
+    #[command(label = "Delete tool", default = "D", default = "Shift+D")]
+    ToolDelete,
+    #[command(label = "Mute tool", default = "T", default = "Shift+T")]
+    ToolMute,
+    #[command(label = "Slice tool", default = "C", default = "Shift+C")]
+    ToolSlice,
+    #[command(label = "Select tool", default = "E", default = "Shift+E")]
+    ToolSelect,
 }
 
 impl PianoCommand {
-    const ALL: [PianoCommand; 17] = [
+    const ALL: [PianoCommand; 29] = [
+        PianoCommand::ToolDraw,
+        PianoCommand::ToolPaint,
+        PianoCommand::ToolDelete,
+        PianoCommand::ToolMute,
+        PianoCommand::ToolSlice,
+        PianoCommand::ToolSelect,
         PianoCommand::RotateLeft,
         PianoCommand::RotateRight,
         PianoCommand::OctaveUp,
@@ -150,9 +181,15 @@ impl PianoCommand {
         PianoCommand::BarLeft,
         PianoCommand::BarRight,
         PianoCommand::Invert,
+        PianoCommand::Duplicate,
+        PianoCommand::ZoomSelection,
         PianoCommand::Quantize,
+        PianoCommand::QuantizeSettings,
+        PianoCommand::Humanize,
         PianoCommand::Legato,
         PianoCommand::Chop,
+        PianoCommand::Arpeggiate,
+        PianoCommand::ChopSettings,
         PianoCommand::Randomize,
         PianoCommand::Claw,
         PianoCommand::Flam,
@@ -169,14 +206,26 @@ impl PianoCommand {
             return Pick::Run("note.edit", json!({"dstart": sign * by}));
         }
         match self {
+            PianoCommand::Duplicate => Pick::Duplicate,
+            PianoCommand::ZoomSelection => Pick::ZoomSelection,
             PianoCommand::RotateLeft => Pick::Rotate(-i64::from(grid)),
             PianoCommand::RotateRight => Pick::Rotate(i64::from(grid)),
             PianoCommand::Quantize => Pick::Run("note.quantize", json!({"grid": grid})),
+            PianoCommand::QuantizeSettings => Pick::Dialog("quantize"),
+            PianoCommand::Humanize => Pick::Dialog("humanize"),
             PianoCommand::Legato => Pick::Run("note.legato", json!({})),
             PianoCommand::Chop => Pick::Run("note.chop", json!({"grid": grid})),
+            PianoCommand::Arpeggiate => Pick::Dialog("arpeggiate"),
+            PianoCommand::ChopSettings => Pick::Dialog("chop"),
             PianoCommand::Randomize => Pick::Dialog("randomize"),
             PianoCommand::Claw => Pick::Dialog("claw"),
             PianoCommand::Flam => Pick::Dialog("flam"),
+            PianoCommand::ToolDraw => Pick::Tool(Tool::Draw),
+            PianoCommand::ToolPaint => Pick::Tool(Tool::Paint),
+            PianoCommand::ToolDelete => Pick::Tool(Tool::Delete),
+            PianoCommand::ToolMute => Pick::Tool(Tool::Mute),
+            PianoCommand::ToolSlice => Pick::Tool(Tool::Slice),
+            PianoCommand::ToolSelect => Pick::Tool(Tool::Select),
             _ => Pick::Invert,
         }
     }
@@ -384,6 +433,9 @@ impl Lane {
 /// What was picked from the note tools, by menu or by key.
 #[derive(Clone)]
 enum Pick {
+    Tool(Tool),
+    Duplicate,
+    ZoomSelection,
     Time(&'static str, Value),
     Rotate(i64),
     Stacked,
@@ -743,7 +795,17 @@ fn color_item(pick: Pick, id: &'static str, label: &'static str, command: &str) 
 /// menu they show in. The quick ones work on `grid`; `scale` is the highlighted scale, as its root
 /// and name; the score export leads them where the host has a file picker (`can_export`).
 fn tools_menu(ui: &mut Ui, has_range: bool, grid: u32, scale: Option<(u8, &str)>, can_export: bool) -> Option<Pick> {
-    let mut pick = None;
+    let on_grid = json!({"grid": grid});
+    let quick = [
+        keyed(Pick::Run("note.quantize", on_grid.clone()), "quantize", "Quantize", "Ctrl+Q"),
+        keyed(Pick::Run("note.legato", json!({})), "legato", "Legato", "Ctrl+L"),
+        keyed(Pick::Run("note.chop", on_grid), "chop", "Chop", "Ctrl+U"),
+        item(Pick::Run("note.glue", json!({})), "glue", "Glue"),
+    ];
+    let mut pick = menu_rows(ui, &quick);
+    let transforms: Vec<_> = [("quantize", "Ctrl+Shift+Q"), ("arpeggiate", "Alt+A"), ("chop", "Ctrl+Shift+U"), ("humanize", "Ctrl+Alt+H")]
+        .into_iter().filter_map(|(id, keys)| dialog_item(id, keys)).chain([MenuRow::Entry(Entry::separator())]).collect();
+    pick = menu_rows(ui, &transforms).or(pick);
     for (id, label, command, params) in [
         ("insertSpace", "Insert space", "pianoRoll.insertSpace", json!({})),
         ("sliceAndInsertSpace", "Slice and insert space", "pianoRoll.insertSpace", json!({"slice":true})),
@@ -757,14 +819,7 @@ fn tools_menu(ui: &mut Ui, has_range: bool, grid: u32, scale: Option<(u8, &str)>
         let score = [item(Pick::ExportMidi, "exportMidi", "Export score as MIDI…"), MenuRow::Entry(Entry::separator())];
         pick = menu_rows(ui, &score).or(pick);
     }
-    let on_grid = json!({"grid": grid});
-    let quick = [
-        keyed(Pick::Run("note.quantize", on_grid.clone()), "quantize", "Quantize", "Ctrl+Q"),
-        keyed(Pick::Run("note.legato", json!({})), "legato", "Legato", "Ctrl+L"),
-        keyed(Pick::Run("note.chop", on_grid), "chop", "Chop", "Ctrl+U"),
-        item(Pick::Run("note.glue", json!({})), "glue", "Glue"),
-    ];
-    pick = menu_rows(ui, &quick).or(pick);
+
     let chords: Vec<MenuRow<Pick>> = CHORDS
         .iter()
         .map(|(kind, _)| MenuRow::Entry(Entry::new(Pick::Run("note.chord", json!({"kind": kind})), title(kind)).key(format!("chord.{kind}"))))
@@ -788,16 +843,12 @@ fn tools_menu(ui: &mut Ui, has_range: bool, grid: u32, scale: Option<(u8, &str)>
     let mut rows = vec![limit, MenuRow::Entry(Entry::separator())];
     rows.extend(
         [
-            ("quantize", ""),
             ("staccato", ""),
-            ("arpeggiate", ""),
             ("strum", ""),
-            ("chop", ""),
             ("claw", "Alt+W"),
             ("flam", "Alt+F"),
             ("thin", ""),
             ("randomize", "Alt+R"),
-            ("humanize", ""),
             ("scaleLevels", ""),
             ("lfo", ""),
         ]
@@ -918,6 +969,17 @@ fn run(app: &mut LoopcraftApp, pick: Pick) {
     let notes = shown(&project, app.session.pattern, ch.id).map_or(&[][..], Vec::as_slice);
     let grid = tool_grid(app, &project);
     match pick {
+        Pick::Duplicate => {
+            let mut params = json!({});
+            if let Some(indexes) = app.note_targets() {
+                params["indexes"] = json!(indexes);
+            }
+            if let Some(result) = app.exec("note.duplicate", params) {
+                app.piano.select(indexes_of(&result), &app.session.project);
+            }
+        }
+        Pick::Tool(tool) => app.session.view.piano.tool = tool,
+        Pick::ZoomSelection => zoom(app, false),
         // With the handle focused the same horizontal keys stretch instead of moving the selection.
         Pick::Run("note.edit", _) if app.piano.stretch_focus => {}
         Pick::Run(command, params) => drop(app.note_tool(command, params)),
@@ -1113,6 +1175,8 @@ pub(crate) fn tools(app: &mut LoopcraftApp, ui: &mut Ui, cx: &mut BodyCx<'_>) {
         .chain(SCALES.iter().enumerate().map(|(i, scale)| Entry::new(scale.0.to_owned(), title(scale.0)).key((i + 1).to_string())))
         .collect();
     let mut chosen = channel;
+    let mut lock = app.session.view.piano.scale_lock;
+    let mut detect = false;
     let piano = &mut app.session.view.piano;
     Bar::new("Piano roll tools", BarKind::Tool).pad_edges(PadEdges::Inline).show(ui, |ui, _| {
         Segmented::new("Tool", Bind::bound(&mut piano.tool), &tools).automation_key("piano.tool").show(ui);
@@ -1139,9 +1203,39 @@ pub(crate) fn tools(app: &mut LoopcraftApp, ui: &mut Ui, cx: &mut BodyCx<'_>) {
                 }
             }
         });
+        ToggleButton::new("Scale lock", Bind::bound(&mut lock))
+            .automation_key("piano.scale.lock")
+            .tooltip("Keep drawing, dragged notes and keyboard input in the selected scale")
+            .show(ui);
+        detect |= Button::new("Detect key").tight()
+            .automation_key("piano.scale.detect")
+            .tooltip("Estimate major or minor from the selected MIDI notes, or from this channel's notes")
+            .show(ui).clicked();
     });
+    if lock != app.session.view.piano.scale_lock {
+        app.exec("piano.scale", json!({"lock":lock}));
+    } else if app.session.view.piano.scale.is_empty() {
+        app.session.view.piano.scale_lock = false;
+    }
     if chosen != channel {
         app.exec("channel.select", json!({"channel": chosen}));
+    }
+    if detect {
+        let mut params = json!({});
+        if let Some(notes) = app.note_targets() {
+            params["indexes"] = json!(notes);
+        }
+        if let Some(result) = app.exec("piano.detectKey", params) {
+            app.status = if result["detected"] == true {
+                let root = NOTE_NAMES[usize::from(app.session.view.piano.root)];
+                format!("Suggested key: {root} {}", title(&app.session.view.piano.scale))
+            } else if result["reason"] == "notenough" {
+                "Select MIDI notes with at least four distinct pitch classes to estimate the key.".into()
+            } else {
+                "The MIDI notes fit several keys. Choose a root and scale manually.".into()
+            };
+            ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
+        }
     }
     let pattern = app.session.pattern;
     taken.run_all(app, ui.ctx(), (channel, pattern), (step, bar));
@@ -1212,12 +1306,16 @@ fn strip(app: &mut LoopcraftApp, ui: &mut Ui, cx: &mut BodyCx<'_>) {
     let mut taken = Taken::default();
     let (on_grid, step, bar) = (app.piano.on_grid, snap_step(app, project.bar_ticks()), project.bar_ticks());
     let (main, can_export) = (app.session.view.snap, app.host.files().can_pick());
+    let selection_count = app.piano.selected.len();
     let piano = &mut app.session.view.piano;
     // The row is in the body's instance of the roll's command scope, so the roll's keys act from its controls (L-213).
     roll_commands(cx, on_grid, (step, bar, grid), &mut taken);
     Bar::new("Piano roll options", BarKind::Tool).pad_edges(PadEdges::Inline).show(ui, |ui, _| {
         // A body may run twice in a pass: only the last run's picks count.
         picks.clear();
+        if selection_count > 0 {
+            Text::new(format!("{selection_count} selected")).automation_key("piano.selectionCount").show(ui);
+        }
         ToggleButton::new("Ghosts", Bind::bound(&mut piano.ghosts))
             .automation_key("piano.ghosts")
             .tooltip("Ghost notes: show the pattern's other channels faintly behind the grid")
@@ -1776,9 +1874,10 @@ fn applied(
 ) {
     // A key drawn or dragged to: on the highlighted scale, when notes snap to it.
     let highlighted = set.highlighted();
-    let in_key = |key: u8| match highlighted.filter(|_| set.snap_to_scale) {
+    let in_key = |key: u8| match highlighted.filter(|_| set.snap_to_scale || set.scale_lock) {
         Some((_, tones)) => match set.keyboard_range {
-            Some((low, high)) => (low..=high).filter(|&k| in_scale(k, set.root, tones)).min_by_key(|&k| k.abs_diff(key)).unwrap_or(key),
+            Some((low, high)) => (low..=high).filter(|&k| in_scale(k, set.root, tones)).min_by_key(|&k| k.abs_diff(key))
+                .unwrap_or_else(|| nearest_in_scale(key, set.root, tones)),
             None => nearest_in_scale(key, set.root, tones),
         },
         None => key,
@@ -1804,7 +1903,8 @@ fn applied(
             EditEvent::Update { value: NoteEdit::Move { notes, dkey, .. }, .. } | EditEvent::Commit { after: NoteEdit::Move { notes, dkey, .. }, .. },
         ) = (app.piano.move_anchor, &mut event)
             && notes.contains(&id)
-            && set.snap_to_scale
+            && (set.snap_to_scale || set.scale_lock)
+            && *dkey != 0
         {
             let pitch = in_key(i16::from(origin).saturating_add(*dkey).clamp(0, 127) as u8);
             *dkey = i16::from(pitch) - i16::from(origin);
@@ -1914,13 +2014,13 @@ fn applied(
     if let Some((other, key, velocity)) = ghost.filter(|_| !set.ghost_lock)
         && app.exec("channel.select", json!({"channel": other})).is_some()
     {
-        app.preview(Some((other, key)), Some(velocity));
+        app.preview(Some((other, set.locked_pitch(key))), Some(velocity));
         app.piano.ghost_held = true;
     }
     // One note sounds at a time: a pressed note at its own velocity, a key of the gutter or the
     // grid at the channel's.
     match out.audition {
-        Some(Some((key, note))) => app.preview(Some((channel, key)), note.and_then(|id| notes.get(id as usize)).map(|n| n.vel)),
+        Some(Some((key, note))) => app.preview(Some((channel, set.locked_pitch(key))), note.and_then(|id| notes.get(id as usize)).map(|n| n.vel)),
         Some(None) => app.preview(None, None),
         None => {}
     }

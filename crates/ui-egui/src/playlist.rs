@@ -146,6 +146,8 @@ enum PlaylistCommand {
     SelectSpan,
     #[command(label = "Duplicate selected clips", default = "Cmd+D", default = "Cmd+B")]
     DuplicateSelected,
+    #[command(label = "Zoom to clip or time selection", default = "Shift+5")]
+    ZoomSelection,
     #[command(label = "Crossfade selected clips", default = "Cmd+F")]
     CrossfadeSelected,
     #[command(label = "Split selected clips at the playhead", default = "Cmd+E")]
@@ -176,13 +178,33 @@ enum PlaylistCommand {
     StartEarlier,
     #[command(id = "playlist.cursorStartLater", label = "Shorten clips at the start", default = "Alt+-")]
     StartLater,
+    // The tools on FL Studio's letters: bare while the typing keyboard is off, with Shift always.
+    #[command(label = "Draw tool", default = "P", default = "Shift+P")]
+    ToolDraw,
+    #[command(label = "Paint tool", default = "B", default = "Shift+B")]
+    ToolPaint,
+    #[command(label = "Delete tool", default = "D", default = "Shift+D")]
+    ToolDelete,
+    #[command(label = "Mute tool", default = "T", default = "Shift+T")]
+    ToolMute,
+    #[command(label = "Slice tool", default = "C", default = "Shift+C")]
+    ToolSlice,
+    #[command(label = "Select tool", default = "E", default = "Shift+E")]
+    ToolSelect,
 }
 
 impl PlaylistCommand {
-    const ALL: [PlaylistCommand; 18] = [
+    const ALL: [PlaylistCommand; 25] = [
+        PlaylistCommand::ToolDraw,
+        PlaylistCommand::ToolPaint,
+        PlaylistCommand::ToolDelete,
+        PlaylistCommand::ToolMute,
+        PlaylistCommand::ToolSlice,
+        PlaylistCommand::ToolSelect,
         PlaylistCommand::QuantizeSelected,
         PlaylistCommand::SelectSpan,
         PlaylistCommand::DuplicateSelected,
+        PlaylistCommand::ZoomSelection,
         PlaylistCommand::CrossfadeSelected,
         PlaylistCommand::SplitSelected,
         PlaylistCommand::PasteTimeHere,
@@ -219,9 +241,16 @@ impl PlaylistCommand {
             PlaylistCommand::QuantizeSelected
             | PlaylistCommand::SelectSpan
             | PlaylistCommand::DuplicateSelected
+            | PlaylistCommand::ZoomSelection
             | PlaylistCommand::CrossfadeSelected
             | PlaylistCommand::SplitSelected
-            | PlaylistCommand::PasteTimeHere => {
+            | PlaylistCommand::PasteTimeHere
+            | PlaylistCommand::ToolDraw
+            | PlaylistCommand::ToolPaint
+            | PlaylistCommand::ToolDelete
+            | PlaylistCommand::ToolMute
+            | PlaylistCommand::ToolSlice
+            | PlaylistCommand::ToolSelect => {
                 return None;
             }
         })
@@ -267,6 +296,8 @@ pub(crate) struct TrackMenu {
     pub at: Rect,
     /// It opened from the colour strip.
     pub colour: bool,
+    /// This was opened from the track's direct mixer-routing button.
+    pub routing: bool,
 }
 
 /// The menu of a group's header row while it is open: the group, and where it hangs.
@@ -328,6 +359,7 @@ pub(crate) struct View {
     focus_selection: bool,
     /// The track stack and visible clip lanes for the next frame's input.
     quantize_grid: Option<(egui::Id, egui::LayerId, Rect)>,
+    zoom_wheel_frame: Option<u64>,
     quantize_key: Option<(egui::Id, Chord)>,
     span: (u32, u32),
     /// The time axis, bound to the timeline and its overview.
@@ -357,6 +389,7 @@ pub(crate) struct View {
     anchor: Option<(u32, usize)>,
     /// The open track menu.
     pub track_menu: Option<TrackMenu>,
+    pub routing_search: String,
     /// The open menu of a group's header row.
     pub group_menu: Option<GroupMenu>,
     /// The open clip menu.
@@ -380,6 +413,7 @@ impl Default for View {
             gesture: 0,
             focus_selection: false,
             quantize_grid: None,
+            zoom_wheel_frame: None,
             quantize_key: None,
             span: (0, 0),
             cursor: (Tick::ZERO, TrackId(0)),
@@ -394,6 +428,7 @@ impl Default for View {
             held: Held::default(),
             anchor: None,
             track_menu: None,
+            routing_search: String::new(),
             group_menu: None,
             clip_menu: None,
             time_menu: None,
@@ -402,6 +437,41 @@ impl Default for View {
 }
 
 impl View {
+    /// Zoom the clip lanes around the wheel's pointer. Start at the view from before the
+    /// wheel, so the timeline's built-in sideways scroll never moves the zoom's anchor.
+    fn zoom_wheel(&mut self, ctx: &egui::Context, mut before: TimeView, end: Tick) {
+        let Some((_, layer, grid)) = self.quantize_grid else { return };
+        let frame = ctx.cumulative_frame_nr();
+        if self.zoom_wheel_frame == Some(frame) || !grid.is_positive() || widgets::menu_or_modal_open(ctx)
+            || !ctx.rect_contains_pointer(layer, grid)
+        {
+            return;
+        }
+        let zooms = |mods: &egui::Modifiers| (mods.ctrl || mods.command) && !mods.shift && !mods.alt;
+        let wheel = ctx.input(|i| {
+            let point = i.pointer.hover_pos()?;
+            let factor = i.raw.events.iter().filter_map(|event| match event {
+                egui::Event::MouseWheel { unit, delta, modifiers, .. } if zooms(modifiers) && delta.y.abs() > delta.x.abs() => {
+                    let points = match unit {
+                        egui::MouseWheelUnit::Point => delta.y,
+                        egui::MouseWheelUnit::Line => delta.y * 32.0,
+                        egui::MouseWheelUnit::Page => delta.y * grid.height(),
+                    };
+                    points.is_finite().then(|| (points * 0.009).clamp(-0.7, 0.7).exp())
+                }
+                egui::Event::Zoom(by) if zooms(&i.modifiers) && by.is_finite() && *by > 0.0 => Some(*by),
+                _ => None,
+            }).product::<f32>();
+            (factor != 1.0).then_some((point, factor))
+        });
+        let Some((point, factor)) = wheel else { return };
+        let at = before.time_at(point.x, grid.left());
+        before.zoom_about_within(f64::from(factor), at, grid.width(), end);
+        self.view = before;
+        self.zoom_wheel_frame = Some(frame);
+        ctx.request_repaint();
+    }
+
     /// Claim the selected clips' key before pane navigation (e.g. F6) and cursor moves.
     /// Craft routes both native and automated presses to the same owner. The claim and
     /// the grid lapse each frame, including when another tab hides the playlist.
@@ -717,6 +787,7 @@ pub(crate) fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
     let mut rows = Vec::new();
     let mut dropped: Option<craft::timeline::ui::TimelineDrop<DragPayload>> = None;
     let mut view = app.playlist.view;
+    let mut view_before_wheel = view;
     let mut cursor = app.playlist.cursor;
     let mut scroll = app.playlist.track_scroll;
     let overlay = Overlay::default();
@@ -777,6 +848,7 @@ pub(crate) fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
                         });
                         // The overview may have moved the view: the timeline starts from where it left it.
                         (view, cursor, scroll) = (app.playlist.view, app.playlist.cursor, app.playlist.track_scroll);
+                        view_before_wheel = view;
                         let timeline = built_apart(|| {
                             let timeline = TimelineView::new("Playlist", Bind::bound(&mut view), grid::format(), end)
                                 .gap(Gap::None)
@@ -948,6 +1020,7 @@ pub(crate) fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
     let hovered = stack_out.as_ref().and_then(|out| out.hovered).filter(|key| TrackGroup::find(&groups, *key).is_none()).map(|track| track.0 as usize);
     let stack_response = stack_out.as_ref().map(|out| out.response.clone());
     app.playlist.quantize_grid = grid.zip(stack_response.as_ref()).map(|(rect, stack)| (stack.id, stack.layer_id, rect.intersect(ui.clip_rect())));
+    app.playlist.zoom_wheel(ui.ctx(), view_before_wheel, end);
     // The playlist scope also routes its default chord to a hovered panel. A pointer
     // over the docked scrollbar may scroll the stack, but cannot target a clip lane.
     if let Some((id, layer, lanes)) = app.playlist.quantize_grid
@@ -1024,7 +1097,7 @@ fn lane_events(
                     app.playlist.group_menu = Some(GroupMenu { group, at: Rect::from_min_size(at, Vec2::ZERO) });
                     continue;
                 }
-                app.playlist.track_menu = Some(TrackMenu { track: request.key.0 as usize, at: Rect::from_min_size(at, Vec2::ZERO), colour: false });
+                app.playlist.track_menu = Some(TrackMenu { track: request.key.0 as usize, at: Rect::from_min_size(at, Vec2::ZERO), colour: false, routing: false });
             }
             _ => {}
         }
@@ -1161,11 +1234,20 @@ fn run(app: &mut LoopcraftApp, project: &Project, command: Fired, hovered: Optio
         Fired::Own(PlaylistCommand::DuplicateSelected) if !group.is_empty() => {
             drop(app.clip_command("playlist.duplicateClips", json!({"clips": group, "inSight": true})));
         }
+        Fired::Own(PlaylistCommand::ZoomSelection) => {
+            app.exec("playlist.zoomSelection", json!({"clips":app.playlist.selected,"inSight":true}));
+        }
         Fired::Own(PlaylistCommand::CrossfadeSelected) if !group.is_empty() => drop(app.clip_command("playlist.crossfade", crossing(&group))),
         Fired::Own(PlaylistCommand::SplitSelected) if !group.is_empty() => {
             drop(app.clip_command("playlist.split", json!({"clips": group, "tick": playhead, "inSight": true})));
         }
         Fired::Own(PlaylistCommand::PasteTimeHere) => app.time_command("playlist.pasteTime"),
+        Fired::Own(PlaylistCommand::ToolDraw) => app.session.view.arrange.tool = Tool::Draw,
+        Fired::Own(PlaylistCommand::ToolPaint) => app.session.view.arrange.tool = Tool::Paint,
+        Fired::Own(PlaylistCommand::ToolDelete) => app.session.view.arrange.tool = Tool::Delete,
+        Fired::Own(PlaylistCommand::ToolMute) => app.session.view.arrange.tool = Tool::Mute,
+        Fired::Own(PlaylistCommand::ToolSlice) => app.session.view.arrange.tool = Tool::Slice,
+        Fired::Own(PlaylistCommand::ToolSelect) => app.session.view.arrange.tool = Tool::Select,
         Fired::Own(own) => {
             let Some((id, by_bar)) = own.on_grid() else { return };
             // A grid step is the cell at the cursor, in the signature in force there; a grid of
@@ -1186,11 +1268,15 @@ fn run(app: &mut LoopcraftApp, project: &Project, command: Fired, hovered: Optio
 fn menus(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project, stack: Option<&Response>, ruler: Option<&Response>) {
     if let (Some(menu), Some(opener)) = (app.playlist.track_menu, stack) {
         let mut open = true;
-        let shown = Menu::context("Track", opener)
-            .automation_key(format!("playlist.track{}.menu", menu.track))
+        let (caption, key) = if menu.routing { ("Mixer routing", "routingMenu") } else { ("Track", "menu") };
+        let shown = Menu::context(caption, opener)
+            .automation_key(format!("playlist.track{}.{key}", menu.track))
             .anchor(Anchor::Rect(menu.at))
             .open(Bind::bound(&mut open))
-            .show(ui, |ui, _| tracks::menu(app, ui, project, menu.track));
+            .show(ui, |ui, _| {
+                if menu.routing { tracks::routing_menu(app, ui, project, menu.track); }
+                else { tracks::menu(app, ui, project, menu.track); }
+            });
         if !open || shown.output.closed.is_some() {
             app.playlist.track_menu = None;
         }

@@ -271,7 +271,12 @@ fn recording_keys(keys: &mut RecordingKeys<'_>, ui: &mut Ui) {
 fn row_one(app: &mut LoopcraftApp, ui: &mut Ui) {
     project_well(app, ui);
     let tall = full_desk(ui);
-    group(ui, "transport", None, |ui| transport(app, ui, tall));
+    group(ui, "transport", None, |ui| {
+        transport(app, ui, tall);
+        if tall {
+            transport_status(app, ui);
+        }
+    });
     group(ui, "tempo", None, |ui| tempo(app, ui));
     group(ui, "metronome", Some(4), |ui| {
         // A context menu can receive input outside the group. Keep it live through release.
@@ -432,6 +437,45 @@ fn transport(app: &mut LoopcraftApp, ui: &mut Ui, tall: bool) {
         _ => return,
     };
     app.exec(command, json!({}));
+}
+
+/// What the transport is doing, over what it plays: a stopped, waiting or pattern-only
+/// transport must not look like a silent song. The narrow desk leaves this out.
+fn transport_status(app: &mut LoopcraftApp, ui: &mut Ui) {
+    let waiting = app.lead == crate::LeadIn::Input;
+    let (state, ink) = match app.lead {
+        _ if !app.transport.playing => ("Stopped", HintInk::Shade(Shade::Faint)),
+        crate::LeadIn::Input => ("Waiting for input", HintInk::Tone(Tone::Bad)),
+        crate::LeadIn::Count => ("Count-in", HintInk::Tone(Tone::Accent)),
+        crate::LeadIn::None if app.recording => ("Recording", HintInk::Tone(Tone::Bad)),
+        crate::LeadIn::None => ("Playing", HintInk::Tone(Tone::Accent)),
+    };
+    let source = if app.session.song_mode { "Full song" } else { "Pattern only" };
+    built_apart(|| Stack::new().gap(Gap::None)).show(ui, |ui, _| {
+        let text = Text::new(state).sample("Waiting for input").automation_key("transport.status");
+        // Recording beats once a second, so it is seen from the corner of the eye.
+        if state == "Recording" && Env::of(ui).motion.mode == craft::behavior::MotionMode::Full {
+            let beat = (ui.input(|i| i.time) * std::f64::consts::TAU).cos() as f32;
+            ui.multiply_opacity(0.7 + 0.3 * beat);
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
+        }
+        match ink {
+            HintInk::Tone(tone) => text.tone(tone),
+            HintInk::Shade(shade) => text.shade(shade),
+        }
+        .show(ui);
+        ui.set_opacity(1.0);
+        Text::new(source).sample("Waiting for input").shade(Shade::Faint).automation_key("transport.source").show(ui);
+    });
+    // Recording waits on purpose; plain playback waiting reads as a stuck Play button.
+    if waiting && app.transport.playing && !app.recording {
+        let play = craft::ui::buttons::Button::new("Play now").tight().tooltip("Turn off Start on input and play").automation_key("transport.playNow").show(ui);
+        if play.clicked() {
+            app.exec("transport.stop", json!({}));
+            app.exec("options.startOnInput", json!({}));
+            app.exec("transport.play", json!({}));
+        }
+    }
 }
 
 /// The tempo well: the whole beats large and the thousandths small, step arrows at its end (a beat a

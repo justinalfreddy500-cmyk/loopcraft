@@ -292,13 +292,13 @@ pub const COMMANDS: &[Command] = &[
     cmd("channel.moveDown", "Move channel down", "", "Alt+Down", MANY, |s, p| each(s, p, true, |s, p| nudge_channel(s, p, false))),
     cmd("channel.sort", "Sort channels", "", "", "by (name: then by mixer track | insert: ties keep their order)", sort_channels),
     cmd("channel.fillSteps", "Fill steps", "", "", "channel?, pattern?, every (steps: 2, 4, 8…), offset? (steps)", fill_steps),
-    cmd("channel.routeToFree", "Route to free mixer track", "", "", MANY, |s, p| each(s, p, false, route_to_free)),
+    cmd("channel.routeToFree", "Route to free mixer track", "", "Ctrl+L", MANY, |s, p| each(s, p, false, route_to_free)),
     cmd(
         "channel.routeFrom",
         "Route channels starting from mixer track",
         "",
-        "",
-        "channel?, channels? (indexes; the rack's selection when neither is given), insert (the first channel's mixer track; the next ones take the tracks after it, one each)",
+        "Ctrl+Shift+L",
+        "channel?, channels? (indexes; the rack's selection when neither is given), insert? (the first channel's mixer track, the selected one by default; the next ones take the tracks after it, one each)",
         route_from,
     ),
     cmd("options.project", "Project settings", "", "", "title? (or name), beats_per_bar? (1–32)", project_settings),
@@ -1368,7 +1368,7 @@ fn route_to_free(s: &mut Session, p: &Value) -> Result<Value> {
 /// the run would start on the master or pass the last mixer track.
 fn route_from(s: &mut Session, p: &Value) -> Result<Value> {
     let list = targets(s, p)?;
-    let start = need_index(p, "insert")?;
+    let start = if p.get("insert").is_none_or(Value::is_null) { s.insert } else { need_index(p, "insert")? };
     let tracks = s.project.mixer.len();
     if let Some(gone) = list.iter().find(|i| **i >= s.project.channels.len()) {
         return Err(missing("channel", *gone));

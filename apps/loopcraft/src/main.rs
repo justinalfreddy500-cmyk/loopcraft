@@ -189,8 +189,8 @@ fn main() -> eframe::Result {
             // Wayland and X11 match the window to the desktop entry by this id.
             .with_app_id(app_id)
             .with_icon(app_icon())
-            .with_inner_size([1920.0, 1080.0])
-            .with_min_inner_size([1024.0, 600.0])
+            .with_maximized(!nightly)
+            .with_min_inner_size([800.0, 480.0])
             .with_decorations(!chrome),
         ..Default::default()
     };
@@ -201,6 +201,11 @@ fn main() -> eframe::Result {
         app_title,
         options,
         Box::new(move |cc| {
+            if !nightly {
+                // A saved normal window can still supply the monitor. Windows fits the maximized
+                // window to that monitor's work area and keeps its taskbar and DPI rules.
+                cc.egui_ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+            }
             // Threads that hear from the outside (audio devices opening, plugin scans, MIDI ports, file
             // choosers) wake the window.
             let wake = {
@@ -216,7 +221,11 @@ fn main() -> eframe::Result {
             let (wake_in, wake_out) = (wake.clone(), wake.clone());
             app.attach_audio_recorder(Box::new(audio_in::CpalIn::new(input).with_clock(clock).with_waker(move || wake_in.wake())));
             app.attach_audio_settings(Box::new(audio.with_waker(move || wake_out.wake())));
-            app.attach_plugin_host(Box::new(plugins::Plugins));
+            if !nightly {
+                app.session.view.floating.mixer = true;
+                app.session.view.floating.piano_roll = true;
+            }
+            app.attach_plugin_host(Box::new(plugins::Plugins::default()));
             if !nightly {
                 app.show_update_outcome_on_start();
             }

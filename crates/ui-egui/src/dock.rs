@@ -11,9 +11,9 @@ use std::sync::{Arc, Weak};
 
 use craft::audio::ui::step_lane::StepLane;
 use craft::behavior::Axis;
-use craft::behavior::dock::{Action, Column, DockEdge, DockPlacement, DockSide, Group, Layout as DockLayout, Node, Permissions, SplitSize, Target, Workspace};
+use craft::behavior::dock::{Action, Column, DockEdge, DockPlacement, DockSide, Group, Layout as DockLayout, Location, Node, Permissions, SplitSize, Target, Workspace};
 use craft::ui::bars::{Bar, BarKind};
-use craft::ui::contract::{Bind, BodyCx, MemoProps, MemoView, Pad, PlainData, ShowContainer as _, SizeLimits, Tracked};
+use craft::ui::contract::{Bind, BodyCx, MemoProps, MemoView, Pad, PlainData, Props as _, Show as _, ShowContainer as _, SizeLimits, Tracked};
 use craft::ui::docking::{DividerKind, DockConfig, DockPanels, HeaderPlace, PanelSpec, PanelSpecs, SourceKind};
 use craft::ui::patterns::dock::DockArea;
 use craft::ui::runtime::egui::areas::{FloatingWindow, floating_front_to_back};
@@ -80,6 +80,8 @@ pub(crate) struct Desk {
     front_window: Option<FloatingWindow>,
     /// The panel of the floating window in front; `None` before `settle`, or with no group in front.
     front: Option<Panel>,
+    /// The workspace editor the user last engaged.
+    last_editor: Option<Panel>,
     /// The windows asked for since the last pass (`show_window`, a window key), resolved in the next `show`.
     asked: Vec<Panel>,
     /// Explicit navigation always shows its destination, even when it is already in front.
@@ -95,6 +97,11 @@ pub(crate) struct Desk {
     editor_bodies: Vec<(Panel, Rect)>,
     /// Painted window extents by dock anchor, including auto-sized editors and minimized titles.
     frames: Vec<(Panel, Rect)>,
+    native_windows: Vec<(Panel, egui::ViewportId)>,
+    /// An explicit maximize/restore request from a floating editor's header.
+    expand_requested: Option<Panel>,
+    /// The expanded editor and its normal bounds, relative to the workspace.
+    expanded: Option<(Panel, Rect)>,
 }
 
 impl Desk {
@@ -180,6 +187,7 @@ impl Desk {
             Arc::make_mut(&mut app.desk.workspace).replace(Arc::unwrap_or_clone(fresh.workspace));
             app.desk.layout = fresh.layout;
             app.desk.rack_share = fresh.rack_share;
+            app.desk.expanded = None;
         }
         app.desk.fit_rack(ui, rack::shown_count(&app.session), app.rack_graph);
         app.piano.grid_bounds = None;
@@ -196,6 +204,7 @@ impl Desk {
         let covered = if app.desk.layout == Layout::Windows { docked.clone() } else { Vec::new() };
         app.desk.toggled = floating.into_iter().chain(covered).collect();
         follow_view(app, room);
+        app.desk.fit_expanded(ui.ctx(), room);
         let before = states(&app.desk.workspace);
         let opened_before: Vec<Panel> = app.desk.workspace.layout().panels().into_iter().copied().collect();
         for panel in &opened {
@@ -253,6 +262,7 @@ impl Desk {
             area.show(ui)
         };
         app.desk.frames.clear();
+        app.desk.native_windows = output.windows;
         for source in &output.sources {
             if source.viewport == ui.ctx().viewport_id()
                 && let SourceKind::WindowGrip(anchor) | SourceKind::WindowResize(anchor, _) = source.kind
@@ -315,18 +325,29 @@ impl Desk {
         }
         app.desk.front_window = report.first().copied();
         app.desk.front = app.desk.front_of(&report);
-        // The window's Escape that no component took (the key stage keeps Escape out of the leftover events: it
-        // is the window's Cancel intent, which a focused button lends too). egui gives a frame's input to its
-        // first pass only, so a second pass of the frame finds no Escape and closes nothing more. Only a
-        // plugin editor closes so: the four workspace windows and the browser are editors, not dialogs, and
-        // Escape leaves them open, floating or docked, as production's did. An open menu or list has the
-        // better claim to the key.
-        let editor_in_front = app.desk.front.filter(|front| matches!(front, Panel::Plugin(_)));
-        let escape = editor_in_front.is_some()
+        // Give popups, dialogs and active pointer gestures first claim on Escape.
+        let editor = match app.desk.front_window {
+            Some(_) => app.desk.front.filter(|panel| matches!(panel, Panel::Plugin(_)) || is_workspace_editor(*panel)),
+            None => app.desk.last_editor.filter(|panel| app.desk.is_open(*panel) && !app.desk.behind_tab(*panel)).or_else(|| {
+                (app.desk.layout == Layout::Windows).then(|| {
+                    [Panel::Playlist, Panel::Mixer, Panel::PianoRoll, Panel::Rack].into_iter()
+                        .find(|panel| app.desk.is_open(*panel) && !app.desk.behind_tab(*panel))
+                }).flatten()
+            }),
+        };
+        let native_editor = app.plugin_host.as_ref().and_then(|host| host.recent_editor());
+        if (native_editor.is_some() || editor.is_some())
+            && !app.dialogs.shows_modal()
+            && !ui.input(|input| input.pointer.any_down())
             && craft::ui::runtime::overlay::open_popups(ui.ctx()).is_empty()
-            && craft::ui::runtime::keys::with_window_intents(ui.ctx(), false, |window| window.take(craft::ui::runtime::keys::Intent::Cancel));
-        if escape && let Some(front) = editor_in_front {
-            app.desk.apply([Action::close_window(front)]);
+            && !craft::ui::runtime::overlay::any_open(ui.ctx(), craft::ui::runtime::overlay::OpenFilter::Modal)
+            && craft::ui::runtime::keys::with_window_intents(ui.ctx(), false, |window| window.take(craft::ui::runtime::keys::Intent::Cancel))
+        {
+            if let (Some(handle), Some(host)) = (native_editor, app.plugin_host.as_mut()) {
+                host.close_editor(handle);
+            } else if let Some(panel) = editor {
+                app.desk.apply([if matches!(panel, Panel::Plugin(_)) { Action::close_window(panel) } else { Action::close(panel) }]);
+            }
         }
         if app.session.view.tools.arrange == Some(Arrange::CloseUnfocused) {
             app.session.view.tools.arrange = None;
@@ -501,6 +522,9 @@ impl Desk {
     /// one shows its tab; a floating one comes forward when it is covered and hides when it is
     /// the window in front, by that pass's report (`settle`).
     pub(crate) fn show_window(&mut self, panel: Panel) {
+        if is_workspace_editor(panel) {
+            self.last_editor = Some(panel);
+        }
         if !self.asked.contains(&panel) {
             self.asked.push(panel);
         }
@@ -512,6 +536,44 @@ impl Desk {
         for action in actions {
             let _ = workspace.apply(action, false, permissions);
         }
+    }
+
+    fn fit_expanded(&mut self, ctx: &egui::Context, room: Rect) {
+        if let Some(panel) = self.expand_requested.take()
+            && self.is_floating(panel)
+        {
+            let restore = self.expanded.take();
+            if let Some((previous, normal)) = restore
+                && self.is_floating(previous)
+            {
+                if let Some(viewport) = self.native_viewport(previous) {
+                    ctx.send_viewport_cmd_to(viewport, egui::ViewportCommand::Fullscreen(false));
+                }
+                self.apply([Action::move_floating(previous, fit_in_room(normal.translate(room.min.to_vec2()), room))]);
+            }
+            if restore.is_none_or(|(previous, _)| previous != panel)
+                && let Some(window) = self.workspace.layout().floating.iter().find(|window| window.contains(&panel))
+            {
+                self.expanded = Some((panel, window.rect.translate(-room.min.to_vec2())));
+                self.raise = Some(panel);
+                if let Some(viewport) = self.native_viewport(panel) {
+                    ctx.send_viewport_cmd_to(viewport, egui::ViewportCommand::Fullscreen(true));
+                }
+            }
+        }
+        if let Some((panel, _)) = self.expanded {
+            if let Some(window) = self.workspace.layout().floating.iter().find(|window| window.contains(&panel)) {
+                if self.native_viewport(panel).is_none() && window.rect != room {
+                    self.apply([Action::move_floating(panel, room)]);
+                }
+            } else {
+                self.expanded = None;
+            }
+        }
+    }
+
+    fn native_viewport(&self, panel: Panel) -> Option<egui::ViewportId> {
+        self.native_windows.iter().find_map(|&(shown, viewport)| (shown == panel).then_some(viewport))
     }
 
     /// Opens `panel` where it was closed, else in its place in the layout; a plugin editor floats
@@ -613,6 +675,10 @@ fn permissions(panel: &Panel) -> Permissions {
     }
 }
 
+fn is_workspace_editor(panel: Panel) -> bool {
+    matches!(panel, Panel::Playlist | Panel::Mixer | Panel::PianoRoll | Panel::Rack)
+}
+
 /// Whether `panel` is a tab of a docked group that another tab of the group covers.
 fn tab_behind(node: &Node<Panel>, panel: Panel) -> bool {
     match node {
@@ -689,15 +755,21 @@ const VIEWED: [Panel; 5] = [Panel::Browser, Panel::Playlist, Panel::PianoRoll, P
 fn float_rect(view: &mut loopcraft_engine::View, desk: &Desk, panel: Panel, room: Rect) -> Option<Rect> {
     let kept = frame_field(panel).and_then(|field| field(&mut view.frames).rect);
     if let Some([x, y, w, h]) = kept {
-        return Some(Rect::from_min_size(room.min + vec2(x, y), vec2(w, h)));
+        return Some(fit_in_room(Rect::from_min_size(room.min + vec2(x, y), vec2(w, h)), room));
     }
     let home = home_room(desk, room);
     let k = (home.size() / HOME_ROOM).min(egui::Vec2::splat(1.0));
     first_rect(panel).map(|first| {
         let size = first.size() * k;
         let size = if panel == Panel::Rack { size.max(RACK_WINDOW_LEAST).min(home.size()) } else { size };
-        Rect::from_min_size(home.min + first.min.to_vec2() * k, size)
+        fit_in_room(Rect::from_min_size(home.min + first.min.to_vec2() * k, size), home)
     })
+}
+
+fn fit_in_room(rect: Rect, room: Rect) -> Rect {
+    let size = rect.size().min(room.size());
+    let at = rect.min.clamp(room.min, room.max - size);
+    Rect::from_min_size(at, size)
 }
 
 /// The workspace a window's first place is measured in, as production's was: `room` beside the
@@ -733,13 +805,21 @@ fn follow_view(app: &mut LoopcraftApp, room: Rect) {
                 app.desk.apply([Action::move_panel(panel, Target::float(rect))]);
             }
         } else if !float && app.desk.is_floating(panel) {
-            let recorded = app.desk.workspace.floated().iter().find(|(floated, _)| *floated == panel).map(|(_, location)| location.clone());
-            let action = match (recorded, app.desk.place(panel)) {
-                (Some(location), _) => Some(Action::restore(panel, location)),
-                (None, Some((anchor, placement))) => Some(Action::move_panel(panel, Target::at(anchor, placement))),
-                (None, None) => None,
+            let layout = app.desk.workspace.layout();
+            let is_docked = |anchor: &Panel| layout.contains(anchor) && !floats(layout, *anchor);
+            let recorded = app.desk.workspace.floated().iter().find_map(|(floated, location)| {
+                (*floated == panel && location.anchor.as_ref().map_or(layout.root.is_none(), is_docked)).then_some(location.clone())
+            });
+            let action = if let Some(location) = recorded {
+                Action::restore(panel, location)
+            } else if let Some((anchor, placement)) = app.desk.place(panel) {
+                Action::move_panel(panel, Target::at(anchor, placement))
+            } else if let Some(anchor) = layout.panels().into_iter().copied().find(is_docked) {
+                Action::move_panel(panel, Target::at(anchor, DockPlacement::Split(DockSide::End)))
+            } else {
+                Action::restore(panel, Location::new(None, DockPlacement::tab(None)))
             };
-            app.desk.apply(action);
+            app.desk.apply([action]);
         }
     }
     // A command that ran earlier in this frame's passes (a mixer track moved from its menu) may have moved or removed an
@@ -802,7 +882,9 @@ fn write_back(app: &mut LoopcraftApp, before: &[(Panel, bool, Option<(Rect, bool
             }
             continue;
         }
-        if let (Some(field), Some((rect, folded))) = (frame_field(panel), floating) {
+        if let (Some(field), Some((rect, folded))) = (frame_field(panel), floating)
+            && app.desk.expanded.is_none_or(|(expanded, _)| expanded != panel)
+        {
             let frame = field(&mut app.session.view.frames);
             let at = rect.min - room.min;
             frame.rect = Some([at.x, at.y, rect.width(), rect.height()]);
@@ -1016,6 +1098,10 @@ impl DockPanels<Panel> for Bodies<'_> {
             }
         }
         let app = &mut *self.app;
+        if !ui.is_sizing_pass() && is_workspace_editor(*panel) &&
+            ui.rect_contains_pointer(ui.max_rect()) && ui.input(|input| input.pointer.any_pressed()) {
+            app.desk.last_editor = Some(*panel);
+        }
         match *panel {
             Panel::Playlist => shown_apart(ui, &mut |ui| playlist::show(app, ui)),
             Panel::PianoRoll => {
@@ -1064,6 +1150,34 @@ impl DockPanels<Panel> for Bodies<'_> {
     /// what is fired at it reaches `cx`, which the panel's tools take from.
     fn group_header(&mut self, panels: &[Panel], active: usize, ui: &mut Ui, cx: &mut BodyCx<'_>) {
         let app = &mut *self.app;
+        if let Some(&panel @ (Panel::Mixer | Panel::PianoRoll)) = panels.get(active) {
+            let floating = app.desk.is_floating(panel);
+            let (caption, hint) = if floating {
+                ("Dock", "Return this editor to the workspace tabs")
+            } else {
+                ("Float", "Open a separate resizable window. Drag its edges to resize it")
+            };
+            let key = format!("panel.{}.floatToggle", key_id(panel));
+            if craft::ui::buttons::Button::new(caption).tight().tooltip(hint).automation_key(key).show(ui).clicked()
+                && let Some(field) = floating_field(panel)
+            {
+                *field(&mut app.session.view.floating) = !floating;
+                ui.ctx().request_repaint();
+            }
+            if floating {
+                let expanded = app.desk.expanded.is_some_and(|(active, _)| active == panel);
+                let (caption, hint) = if expanded {
+                    ("Restore", "Return to the previous floating size")
+                } else {
+                    ("Maximize", "Show this editor full screen")
+                };
+                let key = format!("panel.{}.maximizeToggle", key_id(panel));
+                if craft::ui::buttons::Button::new(caption).tight().tooltip(hint).automation_key(key).show(ui).clicked() {
+                    app.desk.expand_requested = Some(panel);
+                    ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
+                }
+            }
+        }
         match panels.get(active) {
             Some(Panel::Browser) => shown_apart(ui, &mut |ui| self.browser_back = browser::header(app, ui)),
             Some(Panel::Playlist) => shown_apart(ui, &mut |ui| playlist::tools(app, ui)),

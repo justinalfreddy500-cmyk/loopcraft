@@ -66,8 +66,14 @@ impl Hold {
     }
 
     /// Adds `src` as it was the hold's length ago into `dst`, at `gain`.
-    pub fn add(&mut self, [dl, dr]: &mut [Vec<f32>; 2], [sl, sr]: &[Vec<f32>; 2], gain: f32) {
-        self.pass(dl.iter_mut().zip(sl).zip(dr.iter_mut().zip(sr)), |held, (d, s)| *d += std::mem::replace(held, *s) * gain);
+    pub fn add(&mut self, [dl, dr]: &mut [Vec<f32>; 2], [sl, sr]: &[Vec<f32>; 2], gain: f32) -> f32 {
+        let mut peak = 0.0_f32;
+        self.pass(dl.iter_mut().zip(sl).zip(dr.iter_mut().zip(sr)), |held, (d, s)| {
+            let sent = std::mem::replace(held, *s) * gain;
+            *d += sent;
+            peak = peak.max(sent.abs());
+        });
+        peak
     }
 }
 

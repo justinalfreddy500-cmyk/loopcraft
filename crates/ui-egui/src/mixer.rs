@@ -7,7 +7,7 @@ use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 
 use craft::audio::ui::controls::Fader;
-use craft::audio::ui::meter::{ChannelLevel, MeterBridge, MeterLook, MeterZones};
+use craft::audio::ui::meter::{ChannelLevel, MeterBridge, MeterLook, MeterScale, MeterZones, ScaleSide};
 use craft::audio::ui::mixer::{ChannelStrip, NameTurn, RouteKind, StripLayout, StripRoute, StripRow, StripWidth, fader_meter};
 use craft::behavior::{ColumnKey, ColumnWidth, DisplayOrder, DragModifier, DragModifiers, DropOperation, EditEvent, IconId, ItemSource, NavShape, Roving};
 use craft::theme::variant::{Emphasis, Tone};
@@ -16,9 +16,9 @@ use craft::ui::buttons::{Button, IconButton};
 use craft::ui::choice::{Switch, SwitchLook};
 use craft::ui::contract::{
     ActivateOn, Bind, CollectionEvent, ColumnSpec, Gap, LeadOnOpen, LeastWidth, LiveRoom, MemoProps, MemoView, Pad, PadEdges, Props as _, ReorderRule, Scroll,
-    SelectMode, Show as _, ShowCollection as _, ShowContainer as _, Sizing, ToggleColumn, clicked,
+    SelectMode, Show as _, ShowCollection as _, ShowContainer as _, Sizing, ToggleColumn,
 };
-use craft::ui::display::{Badge, BadgeShape, Divider, Elide, Lamp, Text};
+use craft::ui::display::{Badge, BadgeShape, Divider, Elide, Text};
 use craft::ui::layout_components::{Row, Stack};
 use craft::ui::list::{List, ListRow, RowInk, ToggleCell, ToggleFace, ToggleState};
 use craft::ui::menu::{Menu, MenuItem};
@@ -593,12 +593,18 @@ fn meter_bridge(ui: &mut Ui, i: usize, [left, right]: [f32; 2], held: f32) {
             overrides.values.set(MeterLook::Desk);
         },
         |ui| {
-            MeterBridge::new("Level", &levels)
+            let meter = MeterBridge::new("Level", &levels)
                 .automation_key(format!("mixer.{i}.meter"))
-                .tooltip("Left and right channel levels in dB")
+                .tooltip("Left and right post-fader levels in dBFS. The line marks the held peak.")
                 .range(-48.0..=6.0)
-                .zones(MeterZones::new(WARN_DB, 0.0))
-                .show(ui);
+                .clip_light(0.0)
+                .zones(MeterZones::new(WARN_DB, 0.0));
+            let meter = if i == 0 {
+                meter.scale(MeterScale { range: -48.0..=6.0, steps: &[6.0, 12.0, 18.0], side: ScaleSide::End })
+            } else {
+                meter
+            };
+            meter.show(ui);
         },
     );
 }
@@ -721,7 +727,7 @@ fn draw_strip(inputs: &mut StripInputs<'_>, ui: &mut Ui) -> [Option<egui::Id>; 3
         // Keep the whole readout clickable even when its text shrinks to the silence symbol.
         // Use a quiet tile at rest and reserve the warning colour for a clipped peak.
         let look = if clipped { Variant::look(Emphasis::Solid, Tone::Bad) } else { Variant::look(Emphasis::Filled, Tone::Neutral) };
-        let button = Button::new(db(held))
+        let button = Button::new(if clipped { "CLIP".to_owned() } else { db(held) })
             .frame(craft::ui::buttons::ButtonFrame::Dropdown)
             .tight()
             .sizing(Sizing::FillWidth)
@@ -997,6 +1003,7 @@ fn send(ui: &mut Ui, desk: &Desk<'_>, i: usize) {
     let id = format!("mixer.{i}.send");
     let menu = format!("{id}.menu");
     let name = name_of(desk.project, from);
+    let destination = name_of(desk.project, i);
     let only = ("Route to this track only", "mixer.routeTo", json!({"insert": from, "to": i}), true);
     if i == 0 {
         let out = Switch::new(Bind::given(src.to_master))
@@ -1018,13 +1025,22 @@ fn send(ui: &mut Ui, desk: &Desk<'_>, i: usize) {
     let (level, keyed) = src.sends.iter().find(|s| s.to == i).map_or((0.0, false), |s| (s.level, s.sidechain));
     let kind = if keyed { "Sidechain" } else { "Send" };
     widgets::built_apart(|| Row::new().gap(Gap::Tight)).show(ui, |ui, _| {
+        let toggle = Switch::new(Bind::given(level > 0.0))
+            .look(SwitchLook::Lamp)
+            .label(format!("{kind}: {name} to {destination}"))
+            .tooltip(format!("{name} › {destination}. Click to connect or disconnect this send."))
+            .automation_key(format!("{id}.toggle"))
+            .show(ui);
+        if let Some(on) = toggle.events.landed() {
+            desk.exec("mixer.send", json!({"insert": from, "to": i, "level": if *on { 1.0 } else { 0.0 }}));
+        }
         let out = with_env(
             ui,
             |overrides| {
                 overrides.values.set(DialSize::Icon);
             },
             |ui| {
-                let reading = widgets::percent(level);
+                let reading = format!("{} dB", db(level));
                 AngleDial::new(Bind::given(f64::from(level)).reset(1.0))
                     .range(0.0..=1.0)
                     .step(0.001)
@@ -1032,28 +1048,26 @@ fn send(ui: &mut Ui, desk: &Desk<'_>, i: usize) {
                     .drag(DialDrag::Relative)
                     .sweep(135.0)
                     .fill(DialFill::FromStart)
-                    .label(format!("{kind} from {name}"))
+                    .label(format!("{kind}: {name} to {destination}"))
                     .tooltip(format!(
-                        "{kind} from {name}: {reading}. Click to connect, drag to set the level, drag to zero to disconnect, right-click for routing"
+                        "{kind}: {name} › {destination}, {reading}. Drag for level. Right-click to choose audio send or sidechain."
                     ))
                     .value_text(reading)
                     .automation_key(id.clone())
                     .show(ui)
             },
         );
-        Lamp::new(format!("{kind} from {name} on"), if level > 0.0 { 1.0 } else { 0.0 }).tone(if keyed { Tone::Accent } else { Tone::Good }).show(ui);
         // A plain send is the sidechain switched off: either way the send is made when it is missing.
         let sidechain = |on: bool| json!({"insert": from, "to": i, "on": on});
         let items = [
             only.clone(),
             ("Sidechain to this track", "mixer.sidechain", sidechain(true), true),
             ("Send to this track", "mixer.sidechain", sidechain(false), true),
+            ("Disconnect", "mixer.send", json!({"insert": from, "to": i, "level": 0}), level > 0.0),
         ];
         let shown = Menu::context("Routing", &out.response).automation_key(menu.clone()).show(ui, |ui, _| menu_items(ui, &menu, items.clone()));
         if let Some((command, params)) = shown.inner.flatten() {
             desk.exec(command, params);
-        } else if level == 0.0 && out.events.is_empty() && clicked(&out.response) {
-            desk.exec("mixer.send", json!({"insert": from, "to": i, "level": 1.0}));
         } else {
             for (value, drag) in gesture::steps(&out.events, &id) {
                 desk.exec("mixer.send", with_drag(json!({"insert": from, "to": i, "level": value as f32}), drag));
@@ -1062,8 +1076,50 @@ fn send(ui: &mut Ui, desk: &Desk<'_>, i: usize) {
     });
 }
 
+/// Lists both directions for the selected track. These labels are a monitor;
+/// the switches and level dials on the destination strips make changes.
+fn routing_overview(ui: &mut Ui, desk: &Desk<'_>) {
+    let selected = desk.selected;
+    let project = desk.project;
+    let mut routes = Vec::new();
+    for (source, track) in project.mixer.iter().enumerate().skip(1) {
+        let details = track.sends.iter().filter(|send| send.level > 0.0)
+            .map(|send| (send.to, send.sidechain, send.level))
+            .chain(track.to_master.then_some((0, false, 1.0)));
+        for (target, sidechain, level) in details {
+            if source == selected || target == selected {
+                let direction = if source == selected { "OUT" } else { "IN" };
+                let kind = if sidechain { "Sidechain" } else { "Audio" };
+                routes.push(format!("{direction} · {} › {} · {kind} · {} dB", name_of(project, source), name_of(project, target), db(level)));
+            }
+        }
+    }
+    routes.sort_by_key(|route| !route.starts_with("OUT"));
+    let button = Button::new(format!("Routing · {}", routes.len()))
+        .automation_key("mixer.routingOverview")
+        .tooltip("Inspect this track's incoming and outgoing audio sends and sidechains.")
+        .show(ui);
+    if let Some(route) = routes.first() {
+        Text::new(route.clone()).elide(Elide::End).show(ui);
+    }
+    Menu::new("Routing")
+        .opened_by(&button.response, craft::ui::contract::Trigger::Click)
+        .show(ui, |ui, _| {
+            if routes.is_empty() {
+                let _ = MenuItem::heading("No active routes").show(ui);
+            }
+            for route in &routes {
+                let _ = MenuItem::heading(route.clone()).show(ui);
+            }
+        });
+}
+
 /// At least ten rows and a free row after the last effect until the rack is full.
 struct Slots<'a>(&'a [EffectSlot]);
+
+fn effect_name(fx: &EffectSlot) -> &str {
+    fx.plugin.hosted.as_deref().map_or_else(|| fx.plugin.kind.label(), |hosted| hosted.name.as_str())
+}
 
 impl DisplayOrder<usize> for Slots<'_> {
     fn len(&self) -> usize {
@@ -1079,7 +1135,7 @@ impl DisplayOrder<usize> for Slots<'_> {
     }
 
     fn text(&self, at: usize) -> Option<Cow<'_, str>> {
-        Some(self.0.get(at).map_or_else(|| Cow::Owned(format!("Slot {}", at + 1)), |fx| Cow::Borrowed(fx.plugin.kind.label())))
+        Some(self.0.get(at).map_or_else(|| Cow::Owned(format!("Slot {}", at + 1)), |fx| Cow::Borrowed(effect_name(fx))))
     }
 }
 
@@ -1152,6 +1208,7 @@ fn effects(ui: &mut Ui, desk: &Desk<'_>, width: LeastWidth, search: &mut String)
                 desk.exec("mixer.layout", json!({}));
             }
         });
+        routing_overview(ui, desk);
         let mixes = RefCell::new(Vec::new());
         let ctx = ui.ctx().clone();
         let columns = vec![ColumnSpec::toggle(ENABLED, Label::Empty, ToggleColumn::default()), ColumnSpec::new(NAME, Label::Empty, ColumnWidth::fill(1.0))];
@@ -1204,7 +1261,7 @@ fn effects(ui: &mut Ui, desk: &Desk<'_>, width: LeastWidth, search: &mut String)
                         .automation_key(mix.clone());
                     let (mixes, ctx) = (&mixes, &ctx);
                     // A bypassed effect's name is dimmed.
-                    ListRow::new(fx.plugin.kind.label())
+                    ListRow::new(effect_name(fx).to_owned())
                         .layer(true)
                         .ink(if fx.enabled { RowInk::Normal } else { RowInk::Muted })
                         .automation_key(key.clone())
@@ -2350,7 +2407,7 @@ mod tests {
         let knob = rig.rect("mixer.slot1.mix").center();
         rig.drag(knob, knob + egui::vec2(0.0, 70.0));
         let mix = rig.app().session.project.mixer[2].effects[1].mix;
-        assert!(mix < before, "{before} → {mix}");
+        assert!(mix < before, "{before} › {mix}");
         assert_eq!(rig.value("mixer.slot1.mix"), Some(format!("{:.0}%", mix * 100.0)));
         rig.run("edit.undo", json!({}));
         assert_eq!(rig.app().session.project.mixer[2].effects[1].mix, before);

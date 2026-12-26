@@ -29,11 +29,11 @@ pub const COMMANDS: &[Command] = &[
         "options.precount",
         "Recording precount",
         "Options/Recording precount",
-        "",
+        "Ctrl+P",
         "on? (toggles when omitted), bars? (1–4: how many bars are counted in; turns it on unless on is false)",
         precount,
     ),
-    cmd("options.startOnInput", "Start on input", "Options/Start on input", "", ON, |s, p| option(s, p, |o| &mut o.start_on_input)),
+    cmd("options.startOnInput", "Start on input", "Options/Start on input", "Ctrl+I", ON, |s, p| option(s, p, |o| &mut o.start_on_input)),
     cmd("options.blendNotes", "Blend recorded notes", "Options/Blend recorded notes", "", ON, |s, p| option(s, p, |o| &mut o.blend_notes)),
     cmd(
         "options.stepEdit",

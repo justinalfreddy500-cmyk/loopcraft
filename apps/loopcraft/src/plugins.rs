@@ -53,7 +53,10 @@ pub fn answer(path: &str) {
     println!("{}", loopcraft_plugins::scan::answer(std::path::Path::new(path)));
 }
 
-pub struct Plugins;
+#[derive(Default)]
+pub struct Plugins {
+    editors: Vec<u64>,
+}
 
 impl PluginHost for Plugins {
     fn idle(&mut self) {
@@ -61,11 +64,23 @@ impl PluginHost for Plugins {
     }
 
     fn open_editor(&mut self, handle: u64, title: &str) -> Result<(), String> {
-        loopcraft_plugins::open_editor(handle, title)
+        loopcraft_plugins::open_editor(handle, title)?;
+        self.editors.retain(|&opened| opened != handle && loopcraft_plugins::editor_open(opened));
+        self.editors.push(handle);
+        Ok(())
     }
 
     fn editor_open(&self, handle: u64) -> bool {
         loopcraft_plugins::editor_open(handle)
+    }
+
+    fn recent_editor(&self) -> Option<u64> {
+        self.editors.iter().rev().copied().find(|&handle| loopcraft_plugins::editor_open(handle))
+    }
+
+    fn close_editor(&mut self, handle: u64) {
+        loopcraft_plugins::close_editor(handle);
+        self.editors.retain(|&opened| opened != handle);
     }
 
     fn stopped(&self, handle: u64) -> Option<String> {

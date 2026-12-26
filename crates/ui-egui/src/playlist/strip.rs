@@ -92,6 +92,10 @@ fn tool_bar(app: &mut LoopcraftApp, ui: &mut Ui) {
     let project = app.session.project.clone();
     // The dock header already provides vertical space around its tools.
     Bar::new("Playlist tools", BarKind::Tool).pad_edges(PadEdges::Inline).show(ui, |ui, _| {
+        if Button::new("Mic").icon(Icon::Mic.id()).automation_key("playlist.microphone")
+            .tooltip("Choose the microphone, input channel and recording format").show(ui).clicked() {
+            app.invoke("options.audio");
+        }
         // The tool in hand is view state, so `inspect` shows it.
         let entries: Vec<Entry<Tool>> = TOOLS
             .iter()

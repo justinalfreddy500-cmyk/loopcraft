@@ -204,6 +204,28 @@ fn a_metronome_given_a_track_plays_through_its_fader_and_mute_only() {
 }
 
 #[test]
+fn an_auxiliary_send_has_its_own_peak_and_does_not_replace_the_master_route() {
+    let mut project = kick_pattern();
+    project.channels[0].insert = 1;
+    project.mixer[1].sends.push(loopcraft_project::Send { to: 2, level: 0.25, sidechain: false });
+    let render = |project: &Project| {
+        let mut renderer = Renderer::new(Arc::new(project.clone()), bank(), 8000.0);
+        renderer.play();
+        renderer.render(&mut [0.0; 4096]);
+        let mut snapshot = crate::Snapshot::default();
+        renderer.snapshot(&mut snapshot);
+        snapshot
+    };
+    let connected = render(&project);
+    assert!(connected.route_peak(1, 0) > 0.01);
+    assert!((connected.route_peak(1, 2) - connected.route_peak(1, 0) * 0.25).abs() < 1e-5);
+    project.mixer[1].sends.clear();
+    let disconnected = render(&project);
+    assert_eq!(disconnected.route_peak(1, 2), 0.0);
+    assert_eq!(disconnected.route_peak(1, 0), connected.route_peak(1, 0));
+}
+
+#[test]
 fn swing_delays_the_off_beat_sixteenths() {
     let onset = |swing: f32| {
         let mut p = Project { tempo: 120.0, swing, ..Project::default() };

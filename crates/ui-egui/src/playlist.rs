@@ -940,6 +940,13 @@ pub(crate) fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
     let mut ruler_out: Option<TimelineRulerResponse> = None;
     let mut rows = Vec::new();
     let mut dropped: Option<craft::timeline::ui::TimelineDrop<DragPayload>> = None;
+    // Files dragged in from Windows: they land where they are let go, as the browser's do.
+    let mut dropped_files: Option<craft::timeline::ui::TimelineDrop<craft::ui::contract::OsFiles>> = None;
+    let files_rule = |hover: &DropHover<'_, craft::ui::contract::OsFiles>| -> Option<DropPreview> {
+        let track = hover.track?;
+        let start = if hover.in_lane { ticks(hover.at) } else { 0 };
+        Some(DropPreview::outline(track, TimeRange::from_bounds(at(start), at(start.saturating_add(bar)))))
+    };
     let mut view = app.playlist.view;
     let mut view_before_wheel = view;
     let mut cursor = app.playlist.cursor;
@@ -1149,6 +1156,10 @@ pub(crate) fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
                             if layer.drop.is_some() {
                                 dropped = layer.drop;
                             }
+                            let files = TimelineDropLayer::new(&files_rule, area, &shown, &targets, &overlay).show_at(ui, area);
+                            if files.drop.is_some() {
+                                dropped_files = files.drop;
+                            }
                             rows=shown;
                             stack_out = Some(out);
                             // Taken once whichever run of the body takes it, after the tracks showed, so a paste
@@ -1221,6 +1232,30 @@ pub(crate) fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
         cursor_moved(app, &project, cursor_before, &*divisions, mods);
     }
     let ruler_response = ruler_out.as_ref().map(|ruler| ruler.playhead.response.clone());
+    // The zoom handle, over the tracks' scrollbar at the right end of the ruler, as in FL Studio.
+    if let (Some(ruler), Some(stack)) = (&ruler_response, &stack_response) {
+        let zoomed = crate::zoomhandle::show(ui, "playlist", egui::pos2(stack.rect.right(), ruler.rect.top()));
+        let key = egui::Id::unique("playlist.zoomHandle.drag");
+        if zoomed.started {
+            let frame = ui.ctx().cumulative_frame_nr();
+            ui.data_mut(|d| d.insert_temp(key, frame));
+        }
+        if let Some(up) = zoomed.up {
+            let turn = ui.data(|d| d.get_temp::<u64>(key)).unwrap_or(0);
+            let notches = (up / 4.0).trunc();
+            app.exec("playlist.trackHeight", json!({"notches": notches, "drag": format!("zoomHandle.trackHeight.{turn}")}));
+        }
+        if zoomed.reset {
+            app.exec("playlist.trackHeight", json!({"height": "normal"}));
+        }
+        if zoomed.wider != 1.0
+            && let Some(grid) = grid
+        {
+            let at = app.playlist.view.time_at(grid.center().x, grid.left());
+            app.playlist.view.zoom_about_within(f64::from(zoomed.wider), at, grid.width(), end);
+            ui.ctx().request_repaint();
+        }
+    }
     if let Some(ruler) = ruler_out {
         ruler_events(app, ui, ruler, &targets);
     }
@@ -1237,7 +1272,30 @@ pub(crate) fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
     {
         app.exec(command, params);
     }
+    if let Some(drop) = dropped_files
+        && let Some(track) = drop.track
+    {
+        import_files(app, drop.payload, track.0 as usize, ticks(drop.at));
+    }
     menus(app, ui, &project, stack_response.as_ref(), ruler_response.as_ref());
+}
+
+/// Puts the files let go over `track` at `tick` on the playlist: several audio files go on the
+/// tracks below one another. Anything else opens as a file dropped on the window does.
+fn import_files(app: &mut LoopcraftApp, files: craft::ui::contract::OsFiles, track: usize, tick: u32) {
+    let mut next = track;
+    for path in files.files.into_iter().filter_map(|file| file.path) {
+        let text = path.to_string_lossy().into_owned();
+        let kind = loopcraft_engine::library::kind_of(&path);
+        match DragPayload::File(text.clone(), kind.to_owned()).on_playlist(next, tick) {
+            Some((command, params)) => {
+                if app.exec(command, params).is_some() {
+                    next += 1;
+                }
+            }
+            None => crate::payload::open_file(app, &text, kind),
+        }
+    }
 }
 
 /// Hands each track's event to the header and lane hosts and each group header row's to the

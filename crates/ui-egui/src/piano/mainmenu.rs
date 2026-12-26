@@ -24,6 +24,14 @@ pub(super) enum Chosen {
     Ghosts,
     Shading,
     SelectMuted,
+    /// One note at random, or (`true`) more notes added at random to the selection.
+    SelectRandom(bool),
+    /// Every other note, in time order.
+    SelectOdd,
+    /// The time selection around the selected notes.
+    TimeAround,
+    /// The time selection one length back or forward.
+    TimeStep(i64),
     Channel(usize),
     ImportMidi,
     GhostLock,
@@ -202,6 +210,16 @@ fn main_rows(app: &LoopcraftApp, ui: &mut Ui, grid: u32, chosen: &mut Option<Cho
         row(ui, "selectMuted", "Select muted", "", chosen, Chosen::SelectMuted);
         row(ui, "selectStacked", "Select overlapping notes", "", chosen, Chosen::Roll(Pick::Stacked));
         row(ui, "invert", "Invert selection", "Shift+I", chosen, Chosen::Roll(Pick::Invert));
+        Divider::horizontal().show(ui);
+        row(ui, "oneRandom", "Select one at random", "", chosen, Chosen::SelectRandom(false));
+        row(ui, "moreRandom", "Select more at random", "", chosen, Chosen::SelectRandom(true));
+        row(ui, "odd", "Select odd notes", "", chosen, Chosen::SelectOdd);
+        Divider::horizontal().show(ui);
+        row(ui, "timeAround", "Select time around selection", "", chosen, Chosen::TimeAround);
+        if set.range.is_some() {
+            row(ui, "timePrevious", "Select previous time", "", chosen, Chosen::TimeStep(-1));
+            row(ui, "timeNext", "Select next time", "", chosen, Chosen::TimeStep(1));
+        }
     });
     sub(ui, "zoom", "Zoom", |ui| {
         row(ui, "zoomSelection", "Zoom on selection", "Shift+5", chosen, Chosen::Zoom(false));
@@ -224,6 +242,15 @@ fn main_rows(app: &LoopcraftApp, ui: &mut Ui, grid: u32, chosen: &mut Option<Cho
             }
         }
     });
+}
+
+/// Start, end and key of each note of the channel being edited, in their stored order.
+fn channel_notes(app: &LoopcraftApp) -> Vec<(u32, u32, u8)> {
+    let session = &app.session;
+    session.project.channels.get(session.channel)
+        .and_then(|ch| session.project.patterns.get(session.pattern)?.notes.get(&ch.id))
+        .map(|notes| notes.iter().map(|n| (n.start, n.start.saturating_add(n.len), n.key)).collect())
+        .unwrap_or_default()
 }
 
 pub(super) fn apply(app: &mut LoopcraftApp, chosen: Chosen) {
@@ -296,6 +323,52 @@ pub(super) fn apply(app: &mut LoopcraftApp, chosen: Chosen) {
             }
         }
         Chosen::Range(super::ViewPick::ClearRange) => app.session.view.piano.range = None,
+        Chosen::SelectRandom(more) => {
+            let notes = channel_notes(app);
+            let mut free: Vec<usize> = (0..notes.len()).filter(|i| !more || !app.piano.selected.contains(i)).collect();
+            // A small shuffle seeded by the clock: no random crate needed for a picking tool.
+            let mut seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64) | 1;
+            let mut next = move |bound: usize| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                (seed % bound.max(1) as u64) as usize
+            };
+            let take = if more { free.len().div_ceil(4) } else { 1 };
+            if !more {
+                app.piano.selected.clear();
+            }
+            for _ in 0..take {
+                if free.is_empty() {
+                    break;
+                }
+                let at = next(free.len());
+                app.piano.selected.push(free.swap_remove(at));
+            }
+        }
+        Chosen::SelectOdd => {
+            let notes = channel_notes(app);
+            let mut order: Vec<usize> = (0..notes.len()).collect();
+            order.sort_by_key(|&i| (notes[i].0, notes[i].2));
+            app.piano.selected = order.into_iter().step_by(2).collect();
+        }
+        Chosen::TimeAround => {
+            let notes = channel_notes(app);
+            let chosen = app.piano.selected.iter().filter_map(|&i| notes.get(i));
+            let from = chosen.clone().map(|n| n.0).min();
+            let to = chosen.map(|n| n.1).max();
+            match from.zip(to) {
+                Some(range) => app.session.view.piano.range = Some(range),
+                None => app.status = "Select some notes first".into(),
+            }
+        }
+        Chosen::TimeStep(by) => {
+            if let Some((from, to)) = app.session.view.piano.range {
+                let len = to.saturating_sub(from);
+                let start = if by < 0 { from.saturating_sub(len) } else { from.saturating_add(len) };
+                app.session.view.piano.range = Some((start, start.saturating_add(len)));
+            }
+        }
         Chosen::SelectMuted => {
             let session = &app.session;
             let muted = session.project.channels.get(session.channel)

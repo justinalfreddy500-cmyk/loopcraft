@@ -118,8 +118,30 @@ pub(crate) fn scan_state() -> Value {
 pub fn offered() -> Vec<(usize, Found)> {
     let (favorite, hidden) = crate::prefs::with(|p| (p.workspace.favorite_installed.clone(), p.workspace.hidden_installed.clone()));
     let mut list: Vec<(usize, Found)> = installed_plugins().into_iter().enumerate().filter(|(_, f)| !hidden.contains(&f.key())).collect();
+    preferred(&mut list);
     list.sort_by_key(|(_, f)| !favorite.contains(&f.key()));
     list
+}
+
+/// Keeps one of the versions of a plugin installed in several formats: VST3, else CLAP, else VST2.
+/// The plugin manager still lists them all.
+fn preferred(list: &mut Vec<(usize, Found)>) {
+    let rank = |format: Format| match format {
+        Format::Vst3 => 2,
+        Format::Clap => 1,
+        Format::Vst2 => 0,
+    };
+    // "Serum_x64", "Diva(x64)" and "Diva" are one name.
+    let name = |f: &Found| {
+        let plain: String = f.name.to_lowercase().chars().filter(char::is_ascii_alphanumeric).collect();
+        plain.strip_suffix("x64").unwrap_or(&plain).to_string()
+    };
+    let mut best = std::collections::HashMap::new();
+    for (_, f) in list.iter() {
+        let kept = best.entry(name(f)).or_insert(0);
+        *kept = rank(f.format).max(*kept);
+    }
+    list.retain(|(_, f)| best.get(&name(f)) == Some(&rank(f.format)));
 }
 
 /// Every installed plugin as the plugin manager lists it.

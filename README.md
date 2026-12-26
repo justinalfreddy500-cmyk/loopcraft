@@ -1,5 +1,7 @@
 > **Versión modificada / Modified fork.** Esta es una copia personal de [storytold/loopcraft](https://github.com/storytold/loopcraft), cambiada con fines educativos (piano roll, mixer, playlist, grabación y ventanas de plugins más parecidos a otros DAW). No es la versión oficial del equipo ArtCraft. Puedes descargarla, cambiarla y compartirla bajo la licencia MIT o Apache 2.0; los logos de `docs/brand` son marcas de ArtCraft y no entran en esa licencia.
 >
+> **Plugins:** LoopCraft no trae plugins de otras marcas. Cada quien puede instalar los suyos (VST3, CLAP y, en Windows, VST2) y el programa los lee.
+>
 > Para compilarla: instala Rust y ejecuta `cargo build --release -p loopcraft`.
 
 <p align="center">
@@ -219,8 +221,9 @@ window is covered step by step in the [user manual](docs/manual/README.md).
   compressors (multiband and sidechain), gate, limiter and maximizer, distortion, modulation, pitch and
   frequency shifters, stutter, vocoder, lo-fi, a stereo imager, plus a spectrum analyser, loudness
   meter and tuner.
-- **Your own plugins.** CLAP and VST3 instruments and effects installed on your computer are listed in the plugin
-  picker, play in channels and mixer slots, keep their settings in the project and open their own editors.
+- **Your own plugins.** No plugins of other makers come with LoopCraft: install your own, and it reads them. CLAP,
+  VST3 and (on Windows) VST2 instruments and effects installed on your computer are listed in the plugin
+  picker, one version of each (VST3 first, then CLAP, then VST2). They play in channels and mixer slots, keep their settings in the project and open their own editors.
   They are told the song's tempo, time signature, position and whether it plays, so synced delays, LFOs,
   duckers and arpeggiators keep time with it.
   Options ▸ Manage plugins adds folders of your own, hides or stars plugins and looks again; each plugin file

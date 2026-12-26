@@ -14,7 +14,7 @@ use loopcraft_engine::hosting::Found;
 use loopcraft_project::Format;
 use serde::{Deserialize, Serialize};
 
-use crate::{clap, vst3};
+use crate::{clap, vst2, vst3};
 
 /// How long one file may take to be looked at before it is given up on.
 const PATIENCE: Duration = Duration::from_secs(30);
@@ -85,6 +85,13 @@ pub fn look_inside(path: &Path) -> Result<Vec<Found>, String> {
         // A bundle that crashes as it is let go is left out too, as a crash that ends this process is.
         vst3::Module::close(module)?;
         return Ok(found);
+    }
+    if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("dll")) {
+        let found = vst2::look_inside(path)?;
+        return Ok(found
+            .into_iter()
+            .map(|d| Found { format: Format::Vst2, path: text.clone(), id: d.id, name: d.name, vendor: d.vendor, instrument: d.instrument })
+            .collect());
     }
     let lib = clap::Library::open(path)?;
     Ok(lib
@@ -162,6 +169,12 @@ pub fn candidates(more: &[PathBuf]) -> Vec<PathBuf> {
     vst3_dirs.extend(more.iter().cloned());
     let mut all = clap::files(&clap_dirs);
     all.extend(vst3::files(&vst3_dirs));
+    let mut vst2_dirs = vst2::folders();
+    vst2_dirs.extend(more.iter().cloned());
+    // Waves' shell is taken as VST3 when it is there: the VST2 one holds the same plugins.
+    let waves = |path: &PathBuf| path.file_name().is_some_and(|name| name.to_string_lossy().starts_with("WaveShell"));
+    let has_waves = all.iter().any(waves);
+    all.extend(vst2::files(&vst2_dirs).into_iter().filter(|path| !(has_waves && waves(path)) && !path.file_name().is_some_and(|name| name.to_string_lossy().starts_with("FL Studio VSTi"))));
     all.sort();
     all.dedup();
     all

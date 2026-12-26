@@ -1758,6 +1758,9 @@ pub(crate) fn show(app: &mut LoopcraftApp, ui: &mut Ui, _cx: &mut BodyCx<'_>) {
         }
         applied(app, out, (channel, notes), &set, asked.as_ref(), ghost);
     }
+    if let Some(ruler) = ruler {
+        corner_zoom(app, ui, ruler, zone, landing, end);
+    }
     // A batch makes one colour pick, the last press. An earlier Change color must
     // not recolour the whole phrase when the batch ends with Select by color.
     let mut last = None;
@@ -1781,6 +1784,40 @@ pub(crate) fn show(app: &mut LoopcraftApp, ui: &mut Ui, _cx: &mut BodyCx<'_>) {
     zoom_wheel(app, ui, (zone, landing), (view_before_wheel, top_before_wheel), end);
 }
 
+/// The zoom handle at the right end of the ruler, as in FL Studio: up and down sizes the keys,
+/// sideways the time, a double click resets the keys.
+fn corner_zoom(app: &mut LoopcraftApp, ui: &mut Ui, ruler: Rect, zone: Rect, grid: Rect, end: Tick) {
+    let zoomed = crate::zoomhandle::show(ui, "piano", pos2(zone.right(), ruler.top()));
+    let key = egui::Id::unique("piano.zoomHandle.start");
+    let current = app.session.view.piano.key_height.clamp(*KEY_HEIGHTS.start(), *KEY_HEIGHTS.end());
+    if zoomed.started {
+        ui.data_mut(|d| d.insert_temp(key, current));
+    }
+    let asked = match zoomed.up {
+        Some(up) => ui.data(|d| d.get_temp::<f32>(key)).map(|from| from * (up * 0.01).clamp(-3.0, 3.0).exp()),
+        None => zoomed.reset.then(|| loopcraft_engine::pianoroll::State::default().key_height),
+    };
+    if let Some(asked) = asked {
+        let new = asked.clamp(*KEY_HEIGHTS.start(), *KEY_HEIGHTS.end());
+        if new != current {
+            // The key in the middle stays in the middle.
+            let down = grid.height().max(0.0) / 2.0;
+            app.piano.top_key = (app.piano.top_key - down / current + down / new).clamp(0.0, 127.0);
+            app.session.view.piano.key_height = new;
+            app.session.view.piano.keyboard_range = None;
+            ui.ctx().request_repaint();
+        }
+    }
+    if zoomed.wider != 1.0 && grid.is_positive() {
+        let mut view = app.piano.view;
+        let at = view.time_at(grid.center().x, grid.left());
+        let room = Tick(view.time_at(grid.right(), grid.left()).0.saturating_mul(4).max(end.0));
+        view.zoom_about_within(f64::from(zoomed.wider), at, grid.width(), room);
+        app.piano.view = view;
+        ui.ctx().request_repaint();
+    }
+}
+
 /// Ctrl + wheel, as in FL Studio: over the grid it zooms the time around the pointer, over the
 /// keyboard it zooms the height of the keys. The roll scrolls its keys with the same wheel turn,
 /// so both start again from where they were before it.
@@ -1790,7 +1827,9 @@ fn zoom_wheel(app: &mut LoopcraftApp, ui: &Ui, (zone, grid): (Rect, Rect), (mut 
         return;
     }
     let keys = Rect::from_min_max(pos2(zone.left(), grid.top()), pos2(grid.left(), grid.bottom()));
-    let zooms = |mods: &egui::Modifiers| (mods.ctrl || mods.command) && !mods.shift && !mods.alt;
+    // Alt+wheel sizes the keys from anywhere over the roll, as in FL Studio.
+    let alt = ctx.input(|i| i.modifiers.alt && !i.modifiers.ctrl && !i.modifiers.shift);
+    let zooms = |mods: &egui::Modifiers| !mods.shift && ((mods.ctrl || mods.command) != mods.alt);
     let wheel = ctx.input(|i| {
         let point = i.pointer.hover_pos()?;
         let factor = i.raw.events.iter().filter_map(|event| match event {
@@ -1820,7 +1859,7 @@ fn zoom_wheel(app: &mut LoopcraftApp, ui: &Ui, (zone, grid): (Rect, Rect), (mut 
         return;
     }
     app.piano.zoom_wheel_frame = Some(frame);
-    if over_keys {
+    if over_keys || alt {
         app.piano.view = view;
         let piano = &mut app.session.view.piano;
         let row = piano.key_height.clamp(*KEY_HEIGHTS.start(), *KEY_HEIGHTS.end());

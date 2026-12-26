@@ -5,7 +5,8 @@
 //! ```text
 //! loopcraft [project.loopproj] [--demo [song]] [--control <port> [--control-token <token> | --control-token-file <file>]]
 //! ```
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+// Never a console window beside the app, in any build. Output still goes where it is redirected.
+#![cfg_attr(windows, windows_subsystem = "windows")]
 
 use std::sync::{Arc, Mutex};
 

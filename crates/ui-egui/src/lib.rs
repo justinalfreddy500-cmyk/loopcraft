@@ -90,6 +90,7 @@ mod toolbar;
 mod welcome;
 mod widgets;
 mod workspace;
+mod zoomhandle;
 
 pub(crate) use dialogs::FileDialog;
 pub(crate) use payload::DragPayload;

@@ -17,15 +17,17 @@ pub enum Format {
     #[default]
     Clap,
     Vst3,
+    Vst2,
 }
 
 impl Format {
-    pub const ALL: [Format; 2] = [Format::Clap, Format::Vst3];
+    pub const ALL: [Format; 3] = [Format::Clap, Format::Vst3, Format::Vst2];
 
     pub fn label(self) -> &'static str {
         match self {
             Format::Clap => "CLAP",
             Format::Vst3 => "VST3",
+            Format::Vst2 => "VST2",
         }
     }
 }

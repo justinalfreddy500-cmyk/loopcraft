@@ -17,6 +17,7 @@ pub mod guard;
 pub mod main_thread;
 pub mod open_files;
 pub mod scan;
+pub mod vst2;
 pub mod vst3;
 
 use std::path::Path;
@@ -35,6 +36,7 @@ impl Loader for Host {
         match entry.format {
             Format::Clap => clap::load(Path::new(&entry.path), &entry.id, state, rate, max_block),
             Format::Vst3 => vst3::load(Path::new(&entry.path), &entry.id, state, rate, max_block),
+            Format::Vst2 => vst2::load(Path::new(&entry.path), &entry.id, state, rate, max_block),
         }
     }
 }
@@ -74,12 +76,25 @@ pub fn idle() {
             next = Some(next.map_or(due, |n| n.min(due)));
         }
     }
+    for instance in vst2::instances() {
+        if let Some(due) = instance.idle() {
+            next = Some(next.map_or(due, |n| n.min(due)));
+            // A VST2 editor is drawn only when idled: ask for the next frame.
+            wake();
+        }
+    }
     editor::idled(next);
 }
 
 /// Shows the editor of the copy named `handle` ([`Plugin::handle`]), titled `title`. Main thread.
 pub fn open_editor(handle: u64, title: &str) -> Result<(), String> {
     if let Some(instance) = vst3::instance(handle) {
+        if !instance.has_editor() {
+            return Err(format!("{} has no editor that can be shown here", instance.name));
+        }
+        return instance.open_editor(title);
+    }
+    if let Some(instance) = vst2::instance(handle) {
         if !instance.has_editor() {
             return Err(format!("{} has no editor that can be shown here", instance.name));
         }
@@ -96,6 +111,8 @@ pub fn open_editor(handle: u64, title: &str) -> Result<(), String> {
 pub fn close_editor(handle: u64) {
     if let Some(instance) = vst3::instance(handle) {
         instance.close_editor();
+    } else if let Some(instance) = vst2::instance(handle) {
+        instance.close_editor();
     } else if let Some(instance) = clap::instance(handle) {
         instance.close_editor();
     }
@@ -103,12 +120,12 @@ pub fn close_editor(handle: u64) {
 
 /// Whether the editor of the copy named `handle` shows.
 pub fn editor_open(handle: u64) -> bool {
-    vst3::instance(handle).is_some_and(|instance| instance.editor_open()) || clap::instance(handle).is_some_and(|instance| instance.editor_open())
+    vst3::instance(handle).is_some_and(|instance| instance.editor_open()) || vst2::instance(handle).is_some_and(|instance| instance.editor_open()) || clap::instance(handle).is_some_and(|instance| instance.editor_open())
 }
 
 /// Why the copy named `handle` was stopped, when it crashed.
 pub fn stopped(handle: u64) -> Option<String> {
-    let code = vst3::instance(handle).and_then(|instance| instance.crash()).or_else(|| clap::instance(handle).and_then(|instance| instance.crash()));
+    let code = vst3::instance(handle).and_then(|instance| instance.crash()).or_else(|| vst2::instance(handle).and_then(|instance| instance.crash())).or_else(|| clap::instance(handle).and_then(|instance| instance.crash()));
     code.map(guard::describe)
 }
 

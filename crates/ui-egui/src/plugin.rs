@@ -893,6 +893,18 @@ fn installed(app: &mut LoopcraftApp, ui: &mut Ui, place: Place, tag: &str, hoste
     // The copy the song plays, and what became of it.
     let hosts = app.session.with_renderer(|r| r.hosts());
     let handle = hosts.get(hosted.uid).and_then(|shared| shared.try_lock().ok().map(|plugin| plugin.handle())).filter(|handle| *handle != 0);
+    if app.editor_wanted == Some(hosted.uid) {
+        if let (Some(handle), Some(host)) = (handle, app.plugin_host.as_mut()) {
+            app.editor_wanted = None;
+            if let Err(why) = host.open_editor(handle, &hosted.name) {
+                app.status = why;
+            }
+        } else if hosts.failure(hosted.uid).is_some() {
+            app.editor_wanted = None;
+        } else {
+            ui.ctx().request_repaint();
+        }
+    }
     let (status, open) = {
         let host = app.plugin_host.as_ref();
         let status = match (handle, hosts.failure(hosted.uid)) {

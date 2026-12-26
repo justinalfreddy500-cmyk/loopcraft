@@ -210,6 +210,8 @@ enum Act {
     Pick(FileDialog, &'static str, Value),
     /// A click on a slot with an effect: its editor.
     Open(usize, usize),
+    /// A click on an empty slot: the plugin menu of the track.
+    Plugins(usize),
     /// The slot menu's "Save preset…".
     SavePreset(Value),
 }
@@ -390,6 +392,7 @@ fn apply(app: &mut LoopcraftApp, acts: Vec<Act>) {
             Act::Renumber => renumbered(app),
             Act::Pick(dialog, command, params) => app.pick(dialog, Then::Run(command, params, false)),
             Act::Open(insert, slot) => app.open_plugin(PluginTarget::Effect(insert, slot)),
+            Act::Plugins(insert) => crate::plugin_menu::open(app, Some(insert)),
             Act::SavePreset(here) => app.ask("Save preset", "", "preset.save", here),
         }
     }
@@ -1399,7 +1402,10 @@ fn effects(ui: &mut Ui, desk: &Desk<'_>, width: LeastWidth, search: &mut String)
             match event {
                 CollectionEvent::Activate(s) if *s < count => desk.act(Act::Open(insert, *s)),
                 // The effect list of an empty slot starts with nothing typed.
-                CollectionEvent::ContextMenu(request) if request.key >= count => search.clear(),
+                CollectionEvent::ContextMenu(request) if request.key >= count => {
+                    search.clear();
+                    desk.act(Act::Plugins(insert));
+                }
                 CollectionEvent::Toggle(edit) => {
                     if let Some(cell) = edit.landed().filter(|cell| cell.key < count) {
                         desk.exec("mixer.effect", json!({"insert": insert, "slot": cell.key, "enabled": cell.on}));
@@ -1431,7 +1437,8 @@ fn effects(ui: &mut Ui, desk: &Desk<'_>, width: LeastWidth, search: &mut String)
                 desk.exec(command, params);
             }
         }
-        if let Some(s) = shown.menu.as_ref().map(|request| request.key) {
+        // An empty slot has the plugin menu instead.
+        if let Some(s) = shown.menu.as_ref().map(|request| request.key).filter(|s| *s < count) {
             slot_menu(ui, desk, &shown.response, s, &ins.effects, &mut *search);
         }
     });

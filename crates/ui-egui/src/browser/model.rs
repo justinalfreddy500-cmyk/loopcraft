@@ -319,6 +319,7 @@ struct Basis {
     history: (Vec<&'static str>, Vec<&'static str>),
     prefs: u64,
     presets: u64,
+    installed: u64,
     favorites: Vec<String>,
     items: Vec<String>,
     tags: BTreeMap<String, Vec<String>>,
@@ -461,6 +462,7 @@ pub(super) fn build(app: &mut LoopcraftApp, query: String, folders: Vec<String>)
         history: session.history(),
         prefs: loopcraft_engine::prefs::revision(),
         presets: userpresets::revision(),
+        installed: loopcraft_engine::hosting::revision(),
         favorites: library::favorites(),
         items: library::favorite_items(),
         tags: library::tags(),
@@ -578,6 +580,18 @@ fn nodes(app: &LoopcraftApp, browser: &Browser, tab: Tab, closed: &[&'static str
                     let params = json!({"kind": kind.id()});
                     let name = crate::workspace::kind_label(kind);
                     tree.leaf(format!("browser.plugin.{}", kind.id()), 2, shown, &name, false, Kind::Run { command, params, menu });
+                }
+                // The plugins installed on the computer, a folder for each category.
+                let installed = loopcraft_engine::hosting::offered().into_iter().filter(|(_, f)| f.instrument == generators).collect();
+                for (category, list) in loopcraft_engine::categories::grouped(installed) {
+                    let folder = loopcraft_engine::categories::intern(&format!("installed.{key}.{category}"));
+                    if tree.folder(folder, 2, category, shown.1) {
+                        for (_, f) in list {
+                            let params = json!({"plugin": {"format": f.format, "path": f.path, "id": f.id}});
+                            let id = format!("browser.installed.{}", f.key());
+                            tree.leaf(id, 3, shown, &f.name, false, Kind::Run { command: "plugin.addInstalled", params, menu });
+                        }
+                    }
                 }
             }
         }

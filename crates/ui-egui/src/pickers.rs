@@ -119,6 +119,7 @@ pub(crate) fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
         }
     }
     overlay(app, ui);
+    crate::plugin_menu::show(app, ui.ctx());
 }
 
 fn body(app: &mut LoopcraftApp, ui: &mut Ui, tool: Tool) {
@@ -444,6 +445,7 @@ pub(crate) mod tests {
         use loopcraft_engine::hosting::{Found, set_installed};
         let found = |n: usize, name: String| Found {
             format: loopcraft_project::Format::Clap,
+            hint: String::new(),
             path: format!("c:/plugins/maker{n}.clap"),
             id: format!("maker.{n}"),
             name,

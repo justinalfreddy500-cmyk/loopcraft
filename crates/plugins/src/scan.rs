@@ -20,7 +20,7 @@ use crate::{clap, vst2, vst3};
 const PATIENCE: Duration = Duration::from_secs(30);
 /// The cache's own version: a cache of another is started again. 2: builds before it cached VST3
 /// bundles as crashed that only crashed as they were let go.
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 
 /// What one file held when it was last looked at.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -80,6 +80,7 @@ pub fn look_inside(path: &Path) -> Result<Vec<Found>, String> {
                 name: d.name.clone(),
                 vendor: d.vendor.clone(),
                 instrument: d.instrument,
+                hint: d.hint.clone(),
             })
             .collect();
         // A bundle that crashes as it is let go is left out too, as a crash that ends this process is.
@@ -90,14 +91,14 @@ pub fn look_inside(path: &Path) -> Result<Vec<Found>, String> {
         let found = vst2::look_inside(path)?;
         return Ok(found
             .into_iter()
-            .map(|d| Found { format: Format::Vst2, path: text.clone(), id: d.id, name: d.name, vendor: d.vendor, instrument: d.instrument })
+            .map(|d| Found { format: Format::Vst2, path: text.clone(), id: d.id, name: d.name, vendor: d.vendor, instrument: d.instrument, hint: String::new() })
             .collect());
     }
     let lib = clap::Library::open(path)?;
     Ok(lib
         .plugins
         .iter()
-        .map(|d| Found { format: Format::Clap, path: text.clone(), id: d.id.clone(), name: d.name.clone(), vendor: d.vendor.clone(), instrument: d.instrument })
+        .map(|d| Found { format: Format::Clap, path: text.clone(), id: d.id.clone(), name: d.name.clone(), vendor: d.vendor.clone(), instrument: d.instrument, hint: d.hint.clone() })
         .collect())
 }
 
@@ -229,7 +230,7 @@ mod tests {
     use super::*;
 
     fn found(name: &str) -> Found {
-        Found { format: Format::Clap, path: format!("c:/p/{name}.clap"), id: name.into(), name: name.into(), vendor: "Maker".into(), instrument: true }
+        Found { format: Format::Clap, path: format!("c:/p/{name}.clap"), id: name.into(), name: name.into(), vendor: "Maker".into(), instrument: true, hint: String::new() }
     }
 
     #[test]

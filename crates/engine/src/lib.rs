@@ -31,6 +31,7 @@ pub mod composer;
 pub mod controllers;
 pub mod demo;
 pub mod gridkeys;
+pub mod categories;
 pub mod hosting;
 pub mod jobs;
 pub mod library;

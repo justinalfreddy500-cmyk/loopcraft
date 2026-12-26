@@ -126,9 +126,12 @@ pub fn installed_instruments(ui: &mut Ui, menu: &str) -> Option<Value> {
     let _ = Divider::horizontal().show(ui);
     let _ = MenuItem::heading("Installed").show(ui);
     let mut picked = None;
-    for (n, f) in offered {
-        if MenuItem::new(f.name.clone()).automation_key(format!("{menu}.installed.{n}")).show(ui).ran {
-            picked = Some(json!({"format": f.format, "path": f.path, "id": f.id}));
+    for (category, list) in loopcraft_engine::categories::grouped(offered) {
+        let _ = MenuItem::heading(category).show(ui);
+        for (n, f) in list {
+            if MenuItem::new(f.name.clone()).automation_key(format!("{menu}.installed.{n}")).show(ui).ran {
+                picked = Some(json!({"format": f.format, "path": f.path, "id": f.id}));
+            }
         }
     }
     picked

@@ -52,6 +52,9 @@ pub struct Found {
     pub vendor: String,
     /// An instrument (it plays notes); else an effect.
     pub instrument: bool,
+    /// What the plugin says it is ("Fx|Reverb", a CLAP's features); empty when it says nothing.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub hint: String,
 }
 
 impl Found {
@@ -113,6 +116,10 @@ pub(crate) fn scan_state() -> Value {
     json!({"busy": scan.busy, "looked": scan.looked, "skipped": scan.skipped, "found": installed_plugins().len()})
 }
 
+/// Whether the user marked `found` a favourite.
+pub fn is_favorite(found: &Found) -> bool {
+    crate::prefs::with(|p| p.workspace.favorite_installed.contains(&found.key()))
+}
 /// The installed plugins the picker offers: all but the hidden ones, the favourites first, each
 /// with its place in [`installed_plugins`] (what `plugin.addInstalled` takes).
 pub fn offered() -> Vec<(usize, Found)> {
@@ -131,11 +138,7 @@ fn preferred(list: &mut Vec<(usize, Found)>) {
         Format::Clap => 1,
         Format::Vst2 => 0,
     };
-    // "Serum_x64", "Diva(x64)" and "Diva" are one name.
-    let name = |f: &Found| {
-        let plain: String = f.name.to_lowercase().chars().filter(char::is_ascii_alphanumeric).collect();
-        plain.strip_suffix("x64").unwrap_or(&plain).to_string()
-    };
+    let name = |f: &Found| crate::categories::plain(&f.name);
     let mut best = std::collections::HashMap::new();
     for (_, f) in list.iter() {
         let kept = best.entry(name(f)).or_insert(0);
@@ -213,8 +216,16 @@ pub fn cache_path() -> Option<std::path::PathBuf> {
 /// hands it over ([`set_installed`]); a build without a host finds nothing.
 static INSTALLED: Mutex<Vec<Found>> = Mutex::new(Vec::new());
 
+static REVISION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Changes whenever the list of installed plugins does, for what keeps a view of it.
+pub fn revision() -> u64 {
+    REVISION.load(std::sync::atomic::Ordering::Acquire)
+}
+
 /// Hands over the installed plugins the host found.
 pub fn set_installed(found: Vec<Found>) {
+    REVISION.fetch_add(1, std::sync::atomic::Ordering::Release);
     *INSTALLED.lock().unwrap_or_else(PoisonError::into_inner) = found;
 }
 
@@ -288,7 +299,7 @@ mod tests {
     use loopcraft_project::PluginKind;
 
     fn found(id: &str, instrument: bool) -> Found {
-        Found { format: Format::Clap, path: "c:/plugins/maker.clap".into(), id: id.into(), name: id.to_uppercase(), vendor: "Maker".into(), instrument }
+        Found { format: Format::Clap, path: "c:/plugins/maker.clap".into(), id: id.into(), name: id.to_uppercase(), vendor: "Maker".into(), instrument, hint: String::new() }
     }
 
     /// The same list for every test: they share the process's.

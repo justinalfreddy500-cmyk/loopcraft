@@ -70,13 +70,14 @@ fn groups(track: &str) -> Vec<IconPickerGroup<Pick>> {
             .collect();
         groups.push(IconPickerGroup::new(title, items));
     }
-    for category in InstalledCategory::ALL {
-        let title = category.label();
-        let tone = if category == InstalledCategory::Instrument { Tone::Good } else { Tone::Accent };
-        // Keyed by the place in the full list, which `plugin.addInstalled` takes, whatever the filter shows.
-        let items = installed
+    let sorted = loopcraft_engine::categories::grouped(installed);
+    // Generators first, as the plugin database lists them, then effects; each by its category.
+    for (generators, folder, tone) in [(true, "Generators", Tone::Good), (false, "Effects", Tone::Accent)] {
+      for (category, all) in &sorted {
+        let list: Vec<_> = all.iter().filter(|(_, f)| f.instrument == generators).collect();
+        let title = format!("{folder} · {category}");
+        let items = list
             .iter()
-            .filter(|(_, f)| InstalledCategory::of(&f.name, f.instrument) == category)
             .map(|(n, f)| {
                 let made = if f.vendor.is_empty() { String::new() } else { format!(" by {}", f.vendor) };
                 let hint = if f.instrument {
@@ -88,78 +89,14 @@ fn groups(track: &str) -> Vec<IconPickerGroup<Pick>> {
                     .glyph(f.name.clone())
                     .glyph_layout(GlyphLayout::Wide)
                     .lamp(tone)
-                    .keywords(vec![f.vendor.clone(), title.to_owned()])
+                    .keywords(vec![f.vendor.clone(), title.clone()])
                     .automation_key(format!("picker.installed.{n}"))
                     .tooltip(hint)
             })
             .collect();
-        groups.push(IconPickerGroup::new(title, items));
+        groups.push(IconPickerGroup::new(loopcraft_engine::categories::intern(&title), items));
+      }
     }
     groups.retain(|group| !group.items.is_empty());
     groups
-}
-
-/// The scan provides an instrument flag and a name. Use the flag for instruments,
-/// classify recognizable effect names, and keep unrecognized effects available.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum InstalledCategory {
-    Instrument,
-    Vocal,
-    Equalizer,
-    Dynamics,
-    Space,
-    Color,
-    Guitar,
-    Mastering,
-    Utility,
-    Other,
-}
-
-impl InstalledCategory {
-    const ALL: [Self; 10] = [
-        Self::Instrument, Self::Vocal, Self::Equalizer, Self::Dynamics, Self::Space,
-        Self::Color, Self::Guitar, Self::Mastering, Self::Utility, Self::Other,
-    ];
-
-    fn label(self) -> &'static str {
-        match self {
-            Self::Instrument => "Installed instruments",
-            Self::Vocal => "Vocals and pitch",
-            Self::Equalizer => "EQ and filters",
-            Self::Dynamics => "Dynamics and de-essing",
-            Self::Space => "Delay and reverb",
-            Self::Color => "Saturation and modulation",
-            Self::Guitar => "Guitar and amps",
-            Self::Mastering => "Mastering",
-            Self::Utility => "Mix utilities",
-            Self::Other => "Other installed effects",
-        }
-    }
-
-    fn of(name: &str, instrument: bool) -> Self {
-        if instrument {
-            return Self::Instrument;
-        }
-        let name = name.to_ascii_lowercase();
-        let has = |terms: &[&str]| terms.iter().any(|term| name.contains(term));
-        if has(&["ozone", "pro-l", "mastering", "maximizer", "limiter"]) {
-            Self::Mastering
-        } else if has(&["auto-tune", "auto-key", "pitch correction", "fresh air", "vocal tune"]) {
-            Self::Vocal
-        } else if has(&["guitar rig", "amp simulator", "amplitube"]) {
-            Self::Guitar
-        } else if has(&["pro-q", "simplon", "micro", "volcano", "equalizer", " eq", "filter"]) {
-            Self::Equalizer
-        } else if has(&["pro-c", "pro-ds", "pro-g", "pro-mb", "soothe", "compress", "de-ess", "gate"]) {
-            Self::Dynamics
-        } else if has(&["pro-r", "timeless", "delay", "reverb", "echo"]) {
-            Self::Space
-        } else if has(&["saturn", "saturation", "distortion", "chorus", "flanger"]) {
-            Self::Color
-        } else if has(&["relay", "meter", "utility", "gain"]) {
-            Self::Utility
-        } else {
-            Self::Other
-        }
-    }
 }

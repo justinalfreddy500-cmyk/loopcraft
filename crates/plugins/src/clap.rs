@@ -48,6 +48,8 @@ pub struct Descriptor {
     pub vendor: String,
     /// It plays notes; else it is an effect.
     pub instrument: bool,
+    /// Its features, joined with "|".
+    pub hint: String,
 }
 
 /// One loaded plugin file.
@@ -132,7 +134,7 @@ impl Library {
                 if id.is_empty() {
                     continue;
                 }
-                plugins.push(Descriptor { id, name: text((*d).name), vendor: text((*d).vendor), instrument: features.iter().any(|f| f == "instrument") });
+                plugins.push(Descriptor { id, name: text((*d).name), vendor: text((*d).vendor), instrument: features.iter().any(|f| f == "instrument"), hint: features.join("|") });
             }
             Ok(Arc::new(Library { entry, factory, path: path.to_path_buf(), plugins, _module: module, crashed: AtomicU32::new(0) }))
         }

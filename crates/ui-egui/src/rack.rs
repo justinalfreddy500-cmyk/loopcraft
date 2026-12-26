@@ -16,7 +16,7 @@ use craft::ui::buttons::{ActiveLook, Button, ButtonOutput, IconButton, ToggleBut
 use craft::ui::choice::{GroupStyle, Switch, SwitchLook};
 use craft::ui::contract::{
     Bind, Common, Component, Container, ContainerProps, Cx, Entry, Gap, LeastWidth, Pad, PadEdges, PaintUi, Props as _, Role, Scroll, Show as _,
-    ShowContainer as _, Sizing, Trigger,
+    ShowContainer as _, Sizing,
 };
 use craft::ui::display::{Divider, Elide, Lamp, Picture, Shade, Text};
 use craft::ui::layout::{CellAlign, GridFit};
@@ -332,6 +332,8 @@ fn sounding(session: &Session, tick: f64) -> Vec<u32> {
 enum Act {
     /// Runs a command.
     Run(&'static str, Value),
+    /// A click on the add button: the plugin menu of instruments.
+    Plugins,
     /// Selects channel `channel` and opens the instrument of the channel with id `id`.
     Open { channel: usize, id: u32 },
     /// Asks for a text that the command takes as its `name`.
@@ -356,6 +358,7 @@ fn apply(app: &mut LoopcraftApp, ui: &Ui, acts: Vec<Act>) {
             Act::Run(command, params) => {
                 app.exec(command, params);
             }
+            Act::Plugins => crate::plugin_menu::open(app, None),
             Act::Open { channel, id } => {
                 app.exec("channel.select", json!({"channel": channel}));
                 app.open_plugin(PluginTarget::Channel(id));
@@ -1384,7 +1387,9 @@ fn footer(ui: &mut Ui, tail: usize) -> Vec<Act> {
         .tooltip("Add a channel")
         .automation_key("rack.add")
         .show(ui);
-    let menu = Menu::new("Add a channel").automation_key("rack.add.menu").opened_by(&add.response, Trigger::Press).show(ui, |ui, _| {
+    // A click opens the plugin menu in columns; the right button keeps the plain list.
+    let clicked = add.clicked().then_some(Act::Plugins);
+    let menu = Menu::context("Add a channel", &add.response).automation_key("rack.add.menu").show(ui, |ui, _| {
         let mut act = None;
         for k in loopcraft_engine::workspace::visible_kinds().iter().filter(|k| k.is_generator()) {
             if MenuItem::new(k.label()).automation_key(format!("rack.add.menu.{}", k.id())).show(ui).ran {
@@ -1396,7 +1401,7 @@ fn footer(ui: &mut Ui, tail: usize) -> Vec<Act> {
     // The tiled rack can fit the empty group to just this button. It is still
     // a place to drop an instrument even when there is no visible row.
     let inserted = RowDrop::append(tail, add.response.interact_rect).offer(ui, &add.response);
-    menu.inner.flatten().into_iter().chain(inserted).collect()
+    menu.inner.flatten().into_iter().chain(clicked).chain(inserted).collect()
 }
 
 /// A row dragged by its channel button: the channel's index.

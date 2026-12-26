@@ -60,6 +60,7 @@ mod playlist;
 mod plots;
 mod plugin;
 mod plugin_manage;
+mod plugin_menu;
 mod plugin_picker;
 mod project_picker;
 mod rack;
@@ -501,6 +502,10 @@ pub struct LoopcraftApp {
     file_panels: Option<craft::dialogs::service::FilePanels>,
     recorder: Option<Box<dyn AudioRecorder>>,
     pub(crate) plugin_host: Option<Box<dyn PluginHost>>,
+    /// The installed plugin (by its uid) whose own editor is to show as soon as it is loaded.
+    pub(crate) editor_wanted: Option<u64>,
+    /// The plugin menu of a mixer slot or of the rack's add button, while it is open.
+    pub(crate) plugin_menu: Option<plugin_menu::Open>,
     /// Last frame's answer to "should the audio input be captured now?".
     capture_wanted: bool,
     /// The audio take being captured: the song position (in ticks) it started at.
@@ -646,6 +651,8 @@ impl LoopcraftApp {
             #[cfg(not(target_arch = "wasm32"))]
             file_panels: None,
             recorder: None,
+            editor_wanted: None,
+            plugin_menu: None,
             plugin_host: None,
             capture_wanted: false,
             take: None,
@@ -1385,6 +1392,13 @@ impl LoopcraftApp {
             self.plugin_windows.push(target);
         }
         self.desk.reveal(Panel::Plugin(target));
+        // Picking an installed plugin shows its own editor too, where its controls are.
+        let project = &self.session.project;
+        let plugin = match target {
+            PluginTarget::Channel(id) => project.channels.iter().find(|c| c.id == id).map(|c| &c.plugin),
+            PluginTarget::Effect(insert, slot) => project.mixer.get(insert).and_then(|m| m.effects.get(slot)).map(|e| &e.plugin),
+        };
+        self.editor_wanted = plugin.and_then(|p| p.hosted.as_deref()).map(|h| h.uid);
     }
 
     /// One event of the note-recording pass (the engine's `recopts` module): everything a take

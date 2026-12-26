@@ -221,6 +221,7 @@ window is covered step by step in the [user manual](docs/manual/README.md).
   compressors (multiband and sidechain), gate, limiter and maximizer, distortion, modulation, pitch and
   frequency shifters, stutter, vocoder, lo-fi, a stereo imager, plus a spectrum analyser, loudness
   meter and tuner.
+- **Plugin menu.** A click on an empty mixer slot (or the rack's add button) lists your favorite plugins by what they do (reverb, delay, compressors, equalizers...). Search or "Buscar más plugins…" shows every plugin, each with a star to make it a favorite. Picking an installed plugin opens its editor.
 - **Your own plugins.** No plugins of other makers come with LoopCraft: install your own, and it reads them. CLAP,
   VST3 and (on Windows) VST2 instruments and effects installed on your computer are listed in the plugin
   picker, one version of each (VST3 first, then CLAP, then VST2). They play in channels and mixer slots, keep their settings in the project and open their own editors.

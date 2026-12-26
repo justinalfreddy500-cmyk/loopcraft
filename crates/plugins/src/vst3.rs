@@ -45,6 +45,8 @@ pub struct Descriptor {
     pub vendor: String,
     /// It plays notes; else it is an effect.
     pub instrument: bool,
+    /// Its sub-categories, as "Fx|Reverb".
+    pub hint: String,
 }
 
 /// One loaded plugin bundle.
@@ -191,6 +193,7 @@ impl Module {
                         name,
                         vendor,
                         instrument: sub.split('|').any(|s| s == "Instrument"),
+                        hint: sub,
                     })
                 })
                 .collect()

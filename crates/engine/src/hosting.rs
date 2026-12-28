@@ -5,7 +5,7 @@
 
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
-use loopcraft_project::{Channel, EffectSlot, Format, Hosted, MAX_EFFECTS, Plugin};
+use loopcraft_project::{Channel, EffectSlot, Format, Hosted, MAX_EFFECTS, Plugin, Project};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -32,6 +32,14 @@ pub const COMMANDS: &[Command] = &[
     cmd("plugin.state", "Installed plugin's state", "", "", "channel? — or — insert?, slot (an effect)", state),
     cmd("plugin.setState", "Set installed plugin's state", "", "", "channel? — or — insert?, slot; state (as plugin.state answers)", set_state),
     cmd("plugin.replace", "Replace plugin", "", "", "channel? — or — insert?, slot; kind (a built-in one) or plugin (as plugin.addInstalled takes)", replace),
+    cmd(
+        "plugin.threaded",
+        "Allow threaded processing of installed plugin",
+        "",
+        "",
+        "channel? — or — insert?, slot; on (false: it is played on the audio thread alone, for a plugin that crackles when several processor cores share the work)",
+        threaded,
+    ),
     cmd("plugin.savePreset", "Save installed plugin's preset", "", "", "channel? — or — insert?, slot; name", save_preset),
     cmd("plugin.installed", "Installed plugins", "", "", "", installed),
     cmd("plugin.rescan", "Look for installed plugins", "", "", "", rescan),
@@ -266,8 +274,8 @@ fn add_installed(s: &mut Session, p: &Value) -> Result<Value> {
     if found.instrument {
         crate::commands::room_in_rack(s, 1)?;
     }
-    let uid = s.project.fresh_uid();
-    let hosted = Hosted { format: found.format, path: found.path, id: found.id, name: found.name.clone(), vendor: found.vendor, state: String::new(), uid };
+    let uid = s.project.fresh_uid(&s.plugin_uids);
+    let hosted = Hosted { format: found.format, path: found.path, id: found.id, name: found.name.clone(), vendor: found.vendor, state: Default::default(), uid, serial: false };
     let plugin = Plugin::of_hosted(hosted, found.instrument);
     if found.instrument {
         let name = found.name.chars().take(64).collect();
@@ -317,12 +325,22 @@ fn state(s: &mut Session, p: &Value) -> Result<Value> {
 fn set_state(s: &mut Session, p: &Value) -> Result<Value> {
     let state = crate::commands::text(p, "state").ok_or_else(|| Error::BadParam("'state' is required".into()))?.to_string();
     let mut plugin = addressed(s, p)?.clone();
-    let uid = s.project.fresh_uid();
+    let uid = s.project.fresh_uid(&s.plugin_uids);
     let hosted = plugin.hosted.as_deref_mut().ok_or_else(|| Error::BadParam("that is no installed plugin".into()))?;
-    hosted.state = state;
+    hosted.state = state.into();
     hosted.uid = uid;
     put(s, p, plugin)?;
     Ok(json!({"uid": uid}))
+}
+
+/// Whether the plugin may be played beside others, on any processor core.
+fn threaded(s: &mut Session, p: &Value) -> Result<Value> {
+    let mut plugin = addressed(s, p)?.clone();
+    let hosted = plugin.hosted.as_deref_mut().ok_or_else(|| Error::BadParam("that is no installed plugin".into()))?;
+    let on = crate::commands::flag(p, "on")?.unwrap_or(hosted.serial);
+    hosted.serial = !on;
+    put(s, p, plugin)?;
+    Ok(json!({"on": on}))
 }
 
 fn replace(s: &mut Session, p: &Value) -> Result<Value> {
@@ -346,8 +364,8 @@ fn replace(s: &mut Session, p: &Value) -> Result<Value> {
     let mut uid = 0;
     let plugin = match installed {
         Some(f) => {
-            uid = s.project.fresh_uid();
-            let hosted = Hosted { format: f.format, path: f.path, id: f.id, name: f.name, vendor: f.vendor, state: String::new(), uid };
+            uid = s.project.fresh_uid(&s.plugin_uids);
+            let hosted = Hosted { format: f.format, path: f.path, id: f.id, name: f.name, vendor: f.vendor, state: Default::default(), uid, serial: false };
             Plugin::of_hosted(hosted, f.instrument)
         }
         None => Plugin::new(kind.ok_or_else(|| Error::BadParam("'kind' or 'plugin' is required".into()))?),
@@ -378,6 +396,63 @@ fn save_preset(s: &mut Session, p: &Value) -> Result<Value> {
     std::fs::create_dir_all(&folder).map_err(|e| Error::Io(e.to_string()))?;
     std::fs::write(folder.join(format!("{name}.lcstate")), now["state"].as_str().unwrap_or_default()).map_err(|e| Error::Io(e.to_string()))?;
     Ok(json!({"name": name}))
+}
+
+/// The commands that copy an installed plugin, or write one to a file: the copy is of the plugin as
+/// it is now, not as the project last kept it.
+pub(crate) const COPIES: &[&str] = &[
+    "channel.clone",
+    "channel.saveState",
+    "file.exportZip",
+    "mixer.copyEffect",
+    "mixer.duplicate",
+    "mixer.saveState",
+    "playlist.duplicateUnique",
+    "playlist.makeUnique",
+];
+
+/// The uids of the installed plugins `project` has and `next` lacks.
+fn lost(project: &Project, next: &Project) -> std::collections::BTreeSet<u64> {
+    let mut uids: std::collections::BTreeSet<u64> = project.hosted().map(|h| h.uid).collect();
+    if !uids.is_empty() {
+        next.hosted().for_each(|h| drop(uids.remove(&h.uid)));
+    }
+    uids
+}
+
+/// Writes the state of each plugin of `project` that `next` lacks into `project`, while its copy is
+/// still loaded: the history then brings the plugin back as it was when it went.
+pub(crate) fn keep_states(s: &Session, project: &mut Arc<Project>, next: &Project) {
+    let lost = lost(project, next);
+    if lost.is_empty() {
+        return;
+    }
+    let hosts = s.with_renderer(|r| r.hosts());
+    let mut kept = (**project).clone();
+    if hosts.store_of(&mut kept, |uid| lost.contains(&uid)) > 0 {
+        *project = Arc::new(kept);
+    }
+}
+
+/// [`keep_states`] for the session's project, before the history puts `next` in its place.
+pub(crate) fn keep_lost(s: &mut Session, next: &Project) {
+    let mut project = s.project.clone();
+    keep_states(s, &mut project, next);
+    s.project = project;
+}
+
+/// Has the plugins `next` shares with `now` keep the state they have in `now`: the history moves
+/// the project, not what a plugin's own editor changed.
+pub(crate) fn carry_states(now: &Project, next: &mut Arc<Project>) {
+    let known: std::collections::BTreeMap<u64, &loopcraft_project::hosted::State> = now.hosted().map(|h| (h.uid, &h.state)).collect();
+    let differs = |h: &Hosted| known.get(&h.uid).is_some_and(|state| **state != h.state);
+    if next.hosted().any(differs) {
+        for h in Arc::make_mut(next).hosted_mut() {
+            if let Some(state) = known.get(&h.uid) {
+                h.state = (*state).clone();
+            }
+        }
+    }
 }
 
 /// Writes the state each loaded copy has now into the project, so that what is written to disk
@@ -422,6 +497,17 @@ mod tests {
         assert!(s.execute("plugin.addInstalled", &json!({"plugin": 9})).is_err());
         assert!(s.execute("plugin.addInstalled", &json!({"plugin": {"format": "vst3", "path": "x", "id": "verb"}})).is_err());
         assert_eq!(s.execute("plugin.installed", &json!({})).unwrap().as_array().unwrap().len(), 2);
+        // Kept to the audio thread, and let go again; the copy that plays stays the same one.
+        for (given, on) in [(json!({"insert": 1, "slot": 0, "on": false}), false), (json!({"insert": 1, "slot": 0}), true)] {
+            assert_eq!(s.execute("plugin.threaded", &given).unwrap(), json!({"on": on}));
+            let hosted = s.project.mixer[1].effects[0].plugin.hosted.as_deref().unwrap();
+            assert_eq!((hosted.serial, json!(hosted.uid)), (!on, slot["uid"].clone()));
+            assert_eq!(serde_json::to_value(hosted).unwrap().get("serial").is_some(), !on, "a project without it reads as before");
+            if on {
+                (0..2).for_each(|_| drop(s.execute("edit.undo", &json!({})).unwrap()));
+            }
+        }
+        assert!(s.execute("plugin.threaded", &json!({"channel": 0})).is_err(), "a built-in one needs none");
         // Undo takes it away again, like any other edit.
         s.execute("edit.undo", &json!({})).unwrap();
         assert!(s.project.mixer[1].effects.is_empty());

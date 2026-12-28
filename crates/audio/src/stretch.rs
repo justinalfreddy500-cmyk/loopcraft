@@ -21,10 +21,14 @@
 //! its length at a stretch of 1 follows a tempo curve: its copy along the curve has its pitch in it.
 //! shortcut: a clip with a stretch other than 1 does not follow a tempo curve (it keeps the stored
 //! tempo's length); bend its copy along the curve too if that is missed.
+//!
+//! What a sampler does to the whole of its sample before it plays (`sampler::REMOVE_DC` to
+//! `sampler::POGO`) is in the copy too: the sample is treated first and then stretched, and one
+//! that is only treated plays a copy of its own length.
 
 use std::sync::Arc;
 
-use loopcraft_dsp::{AudioBuffer, MAX_RATIO, Quality};
+use loopcraft_dsp::{AudioBuffer, MAX_RATIO, Quality, Treatment};
 use loopcraft_project::{AudioProps, CLIP_STRETCH, Clip, ClipSource, PPQ, Plugin, PluginKind, Project, Tick, sampler};
 
 use crate::{SampleBank, clock_pieces, key_ratio, sane_tempo};
@@ -65,17 +69,25 @@ impl Bend {
     }
 }
 
-/// What a copy is made as: `time` times as long and `pitch` times as high, or along a tempo curve.
+/// What a copy is made as: treated, and `time` times as long and `pitch` times as high, or along a tempo curve.
 #[derive(Clone, PartialEq)]
 struct Recipe {
     time: f64,
     pitch: f64,
     quality: Quality,
+    treat: Treatment,
     bend: Option<Bend>,
 }
 
 impl Recipe {
     fn make(&self, source: &AudioBuffer) -> AudioBuffer {
+        let treated = (!self.treat.is_neutral()).then(|| self.treat.apply(source));
+        if self.bend.is_none() && self.time == 1.0 && self.pitch == 1.0
+            && let Some(treated) = treated
+        {
+            return treated;
+        }
+        let source = treated.as_ref().unwrap_or(source);
         let mut audio = match &self.bend {
             None => loopcraft_dsp::stretch(source, self.time * self.pitch, self.quality),
             Some(bend) => {
@@ -97,6 +109,33 @@ fn quality(p: &Plugin) -> Quality {
     if p.get(sampler::QUALITY) >= 0.5 { Quality::Rhythmic } else { Quality::Tonal }
 }
 
+/// What the sampler does to the whole of its sample.
+fn treatment(p: &Plugin) -> Treatment {
+    if p.kind != PluginKind::Sampler {
+        return Treatment::default();
+    }
+    let on = |param: usize| p.get(param) >= 0.5;
+    let treat = Treatment {
+        centre: on(sampler::REMOVE_DC),
+        normalize: on(sampler::NORMALIZE),
+        invert: on(sampler::POLARITY),
+        sweep: on(sampler::FADE_STEREO),
+        swap: on(sampler::SWAP_STEREO),
+        fades: (p.get(sampler::FADE_IN), p.get(sampler::FADE_OUT)),
+        span: sampler::regions(p).0,
+        trim: p.get(sampler::TRIM),
+        boost: p.get(sampler::BOOST),
+        clip: p.get(sampler::CLIP),
+        tilt: p.get(sampler::EQ),
+        ring: (p.get(sampler::RING_MIX), p.get(sampler::RING_FREQ)),
+        filter: (p.get(sampler::PRE_CUT), p.get(sampler::PRE_RES)),
+        reverb: (p.get(sampler::REVERB), on(sampler::REVERB_TYPE)),
+        apart: p.get(sampler::STEREO_DELAY),
+        bend: p.get(sampler::POGO),
+    };
+    treat.settled()
+}
+
 /// The sampler's own tempo (0 when unknown), its pitch as a factor and its quality, while its stretch is on.
 fn stretching(p: &Plugin) -> Option<(f64, f64, Quality)> {
     let on = p.kind == PluginKind::Sampler && p.get(sampler::STRETCH) >= 0.5;
@@ -112,14 +151,18 @@ fn own(p: &Plugin, audio: &AudioProps, tempo: f32) -> Option<Recipe> {
     let (time, pitch) = factors(p, tempo).map_or((1.0, 1.0), |whole| (whole.time, whole.pitch));
     let stretch = f64::from(audio.stretch.clamp(CLIP_STRETCH.0, CLIP_STRETCH.1));
     let clip_pitch = if audio.resample { audio.pitch() / stretch } else { audio.pitch() };
-    Some(Recipe { time: time * stretch, pitch: pitch * clip_pitch, quality: quality(p), bend: None })
+    Some(Recipe { time: time * stretch, pitch: pitch * clip_pitch, quality: quality(p), treat: treatment(p), bend: None })
 }
 
 /// How the plugin's sample is to play at `tempo`; `None` when it plays as it is.
 fn factors(p: &Plugin, tempo: f32) -> Option<Recipe> {
-    let (own, pitch, quality) = stretching(p)?;
-    let time = if own > 0.0 { own / f64::from(tempo) } else { 1.0 };
-    (time != 1.0 || pitch != 1.0).then_some(Recipe { time, pitch, quality, bend: None })
+    let treat = treatment(p);
+    let (time, pitch, quality) = match stretching(p) {
+        Some((own, pitch, quality)) => (if own > 0.0 { own / f64::from(tempo) } else { 1.0 }, pitch, quality),
+        // The voice repitches it; nothing is stretched.
+        None => (1.0, 1.0, Quality::Tonal),
+    };
+    (time != 1.0 || pitch != 1.0 || !treat.is_neutral()).then_some(Recipe { time, pitch, quality, treat, bend: None })
 }
 
 /// How `clip` of a channel playing `p` is to play its sample; `None` where the tempo is the stored
@@ -153,7 +196,7 @@ fn bent(project: &Project, clip: &Clip, channel: u32, p: &Plugin, source: &Audio
         }
     }
     let bend = Bend { clip: (channel, clip.start, clip.len, clip.offset), kept, from, to, per_tick, secs };
-    moved.then_some(Recipe { time: 1.0, pitch: pitch * kept, quality, bend: Some(bend) })
+    moved.then_some(Recipe { time: 1.0, pitch: pitch * kept, quality, treat: treatment(p), bend: Some(bend) })
 }
 
 /// Whether a clip's own settings let it follow a tempo curve: it plays forwards with no stretch
@@ -243,7 +286,7 @@ impl Stretched {
     }
 
     fn nearest(&self, wanted: Recipe, source: &Arc<AudioBuffer>) -> Option<&Arc<AudioBuffer>> {
-        let other = |e: &Entry| f64::from(u8::from(e.recipe.quality != wanted.quality));
+        let other = |e: &Entry| f64::from(u8::from(e.recipe.quality != wanted.quality) + u8::from(e.recipe.treat != wanted.treat));
         let off = |e: &Entry| (e.recipe.time - wanted.time).abs() + (e.recipe.pitch - wanted.pitch).abs() + other(e);
         let whole = self.0.iter().filter(|e| e.recipe.bend.is_none() && Arc::ptr_eq(&e.source, source));
         whole.min_by(|a, b| off(a).total_cmp(&off(b))).map(|e| &e.audio)

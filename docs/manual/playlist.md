@@ -41,7 +41,8 @@ Open it with <kbd>F5</kbd>. The transport must read **SONG** (<kbd>L</kbd>) for 
   the picks for another change. The arrow at the picker's left edge marks the pattern a click on the grid places,
   whether it is picked or not.
 - **Track headers**: the name, and on a track 40 points tall or more a second line with the menu
-  key (**…**), the padlock, the record-arm light and the mute light.
+  key (**…**), the padlock, the record-arm light and the mute light. A track recorded round a loop
+  has an arrow button that opens [its takes](recording.md#several-takes-one-voice) under it.
 - **The overview** across the top: the whole song in miniature, each clip a short block in its
   colour on its track's row, with the stretch the grid shows as a lighter window. Drag the window
   to scroll, drag either of its edges to zoom, click elsewhere to centre the grid there. It is the
@@ -158,22 +159,53 @@ Each one plays a sampler channel that is added to the rack.
 
 ![The menu of an audio clip](images/playlist-audio-clip-menu.png)
 
-Its menu adds:
+Its menu has a section for each side of it. The rows every clip has that are not listed here (slicing,
+quantizing, splitting, grouping, consolidating, selecting layers) are under **More**.
+
+**Audio clip**
 
 | Item | What it does |
 |---|---|
+| Preview | Plays the clip's part of its sample once, by itself |
+| Muted | A tick shows the clip is muted |
+| Rename…, Color… | The name and colour of the channel the clip plays |
+| Select source channel | Makes the clip play another audio channel; its place, length and fades stay |
+| Channel settings | Opens the window of the clip's channel, with the sampler's pages |
+| Select all similar clips | Selects every clip of the same sound |
+| Delete | |
+
+**Region**
+
+| Item | What it does |
+|---|---|
+| Select region | **Full**, or the part between two markers of the sample |
+| Chop ▸ Chop into regions | Cuts the clip at the markers of its sample |
+| Chop ▸ Dull, Medium, Sharp auto-slicing | Cuts at the hits: only the strongest, or fainter ones too |
+| Chop ▸ Time based | Cuts every bar, beat or part of a beat, counted from the clip's start |
+| Chop ▸ Repeating | Repeats the first part of the clip for as long as the clip is: **1/4 loop** plays its first quarter four times |
+
+**Sample, automation and fades**
+
+| Item | What it does |
+|---|---|
+| Make unique as sample | Writes the part the clip plays to a file of its own, on a channel of its own |
+| Pitch-correct sample | Gives the clip's channel a mixer track of its own with Taller Tune on it, and opens it. Greyed when Taller Tune is not installed |
+| Detect tempo | Finds the sample's tempo in the range you pick, or takes the one you type (in BPM, or as the number of beats the sample lasts), and stretches the clip to the song's. **No tempo** takes the stretch away |
+| Fit to tempo | The same, in the range nearest to the song's tempo |
+| Automate | An automation clip for the channel's **Panning** or **Volume** |
+| Fade in curve, Fade out curve | The shape of one fade, its reset, or a crossfade with the neighbours |
 | Edit sample… | Opens the [audio editor](audio-editor.md) |
 | Reverse / Play forwards | |
 | Gain | The clip's own level |
-| Remove fades | |
-| Fade curve | Straight, equal power or S-curve, for both fades |
+| Reset fades | Removes both fades |
+| Fade curve (both) | Straight, equal power or S-curve, for both fades |
 | Crossfade | Fades the clip into its neighbours: see [Crossfades](#crossfades) |
 | Pitch and stretch… | The clip's own transpose (±24 semitones), fine pitch (±100 cents), stretch (0.25 to 4 times as long) and Keep length (repitch at the same length) |
-| Stretch mode: Resample (change pitch) | Links pitch to playback speed when stretching this clip. Turn it off to preserve pitch. |
-| Fit to bars… | Stretches the clip to last that many bars |
-| Reset stretch | Returns the factor to 1 and keeps the same part of the sample. If the factor is already 1, it switches off Keep length. |
-| Chop at transients… | Cuts the clip at the hits of its sample. Sensitivity sets how faint a hit still cuts |
-| Strip silence… | Takes the silent stretches out and leaves what sounds as clips of its own. Threshold is the level below which it counts as silence; the shortest silence is in milliseconds |
+| Stretching ▸ Stretch mode: Resample (change pitch) | Links pitch to playback speed when stretching this clip. Turn it off to preserve pitch. |
+| Stretching ▸ Fit to bars… | Stretches the clip to last that many bars |
+| Stretching ▸ Reset stretch | Returns the factor to 1 and keeps the same part of the sample. If the factor is already 1, it switches off Keep length. |
+| Chop ▸ Chop at transients… | Cuts the clip at the hits of its sample. Sensitivity sets how faint a hit still cuts |
+| Chop ▸ Strip silence… | Takes the silent stretches out and leaves what sounds as clips of its own. Threshold is the level below which it counts as silence; the shortest silence is in milliseconds |
 
 Chopping and stripping silence are each one undo step, and need a clip that plays forwards.
 
@@ -475,7 +507,7 @@ table is under [Keyboard and screen readers](interface.md#keyboard-and-screen-re
 - A stretched clip does not follow a tempo automation clip: it keeps the length it has at the
   project tempo.
 - Each change of a clip's stretch rounds its start in the sample and its fades to a tick.
-- Chop and Strip silence do not count in the sampler's own pitch or tempo-following stretch.
+- Chop, Strip silence and Make unique as sample do not count in the sampler's own pitch or tempo-following stretch.
 - Crossfades, stretch and pitch were checked by measuring rendered audio, not by ear.
 - Automation clips are not consolidated; the automation that plays over the stretch is in the audio.
 - Automation clips are covered in [Automation](automation.md).

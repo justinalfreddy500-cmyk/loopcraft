@@ -46,7 +46,7 @@ pub const COMMANDS: &[Command] = &[
 ];
 
 /// The most clips one chop or strip leaves.
-const MAX_PARTS: usize = 1024;
+pub(crate) const MAX_PARTS: usize = 1024;
 
 /// What an audio clip plays of its channel's sample.
 pub struct ClipAudio<'a> {
@@ -90,7 +90,7 @@ impl Session {
 }
 
 /// The audio clip the command names, with what it plays: forwards, as the cutting commands need it.
-fn forwards<'a>(s: &'a Session, p: &Value, what: &str) -> Result<(usize, Clip, ClipAudio<'a>)> {
+pub(crate) fn forwards<'a>(s: &'a Session, p: &Value, what: &str) -> Result<(usize, Clip, ClipAudio<'a>)> {
     let (i, clip) = clip_at(s, p)?;
     let audio = s.clip_audio(&clip).ok_or_else(|| Error::BadParam(format!("clip {i} is not an audio clip with a sample loaded")))?;
     if clip.audio.reversed {
@@ -171,7 +171,7 @@ fn split(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// Cuts clip `i` at the song ticks `cuts` and answers with the clips it is now.
-fn parts(s: &mut Session, i: usize, mut cuts: Vec<Tick>) -> Result<Value> {
+pub(crate) fn parts(s: &mut Session, i: usize, mut cuts: Vec<Tick>) -> Result<Value> {
     cuts.sort_unstable();
     cuts.dedup();
     if cuts.len() >= MAX_PARTS {

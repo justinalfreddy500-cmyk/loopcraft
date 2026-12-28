@@ -59,6 +59,25 @@ Plugin id `sampler`.
 | Crossfade | `crossfade` | 0 to 500 | ms | 0 |
 | Vel > volume | `vel_volume` | 0 to 1 |  | 1 |
 | Interpolation | `interpolation` | Linear, Cubic |  | Linear |
+| Remove DC | `remove_dc` | Off, On |  | Off |
+| Normalize | `normalize` | Off, On |  | Off |
+| Reverse polarity | `polarity` | Off, On |  | Off |
+| Fade stereo | `fade_stereo` | Off, On |  | Off |
+| Swap stereo | `swap_stereo` | Off, On |  | Off |
+| Fade in | `fade_in` | 0 to 1 |  | 0 |
+| Fade out | `fade_out` | 0 to 1 |  | 0 |
+| Trim | `trim` | 0 to 1 |  | 0 |
+| Boost | `boost` | 0 to 1 |  | 0 |
+| Clip | `clip` | 0 to 1 |  | 0 |
+| EQ | `eq` | -1 to 1 |  | 0 |
+| RM mix | `ring_mix` | 0 to 1 |  | 0 |
+| RM freq | `ring_freq` | 20 to 5000 | Hz | 440 |
+| Cut | `pre_cut` | 0 to 1 |  | 1 |
+| Res | `pre_res` | 0 to 1 |  | 0 |
+| Reverb type | `reverb_type` | A, B |  | A |
+| Reverb | `reverb` | 0 to 1 |  | 0 |
+| Stereo delay | `stereo_delay` | -1 to 1 |  | 0 |
+| Pogo | `pogo` | -1 to 1 |  | 0 |
 
 Factory presets: Tight One-Shot, Pad Swell, Plucky, Low-Pass Sweep, Wobble, Pitch Drop, Reverse Swell, Vibrato Lead, Humanised Hits, Gated Stab.
 

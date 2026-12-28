@@ -13,8 +13,9 @@ use std::sync::{Arc, Mutex};
 use loopcraft_audio::hosted::{Change, Cycle, Note, Param, Plugin as Played, Touch, Transport};
 use vst3::Steinberg::Vst::{
     AudioBusBuffers, BusDirection, BusDirections, BusDirections_, BusInfo, Event, Event_, IAudioProcessor, IAudioProcessorTrait, IComponent, IComponentHandler,
+    IComponentHandler2, IComponentHandler2Trait, IComponentHandlerTrait,
     IComponentTrait, IComponentVtbl, IEditController, IEditControllerTrait, IEventListTrait, IParamValueQueue, IParamValueQueueTrait, IParameterChanges,
-    IParameterChangesTrait, IoMode, MediaType, MediaTypes, MediaTypes_, ParamID, ParamValue, ParameterInfo, ParameterInfo_, ProcessContext, ProcessContext_,
+    ControllerNumbers_, CtrlNumber, IMidiMapping, IMidiMappingTrait, IParameterChangesTrait, IoMode, ProcessModes_, RestartFlags_, MediaType, MediaTypes, MediaTypes_, ParamID, ParamValue, ParameterInfo, ParameterInfo_, ProcessContext, ProcessContext_,
     ProcessData, ProcessSetup, RoutingInfo, SpeakerArr, SpeakerArrangement, String128, TChar,
 };
 use vst3::Steinberg::{
@@ -23,7 +24,7 @@ use vst3::Steinberg::{
 };
 use vst3::{Class, ComPtr, ComRef, ComWrapper, Interface};
 
-use crate::vst3::{Binary, Module, byte, hex, load, remember};
+use crate::vst3::{Binary, Handler, Module, byte, hex, keep, load, remember};
 
 const SYNTH: TUID = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
 const HALF: TUID = [16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1];
@@ -35,12 +36,21 @@ const CONTROLLER: TUID = [7; 16];
 /// listed: it is made by its id.
 const BROKEN_PARAMS: TUID = [11; 16];
 const CRASHING_CONTROLLER: TUID = [12; 16];
+/// An effect with a mono sidechain input, which it adds to its sound. Not listed either.
+const KEYED: TUID = [13; 16];
 
 thread_local! {
     /// The process context the last block played on this thread was handed, `None` for none.
     static TOLD: Cell<Option<ProcessContext>> = const { Cell::new(None) };
     /// The parameter changes the last block played on this thread was handed: id, frame, value.
     static CHANGED: std::cell::RefCell<Vec<(ParamID, int32, f64)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// How late the synth is, once it is made active again after this is set.
+    static LATER: Cell<u32> = const { Cell::new(0) };
+    /// What the synth's processor was told, in order: "stop", "start", and the mode of a setup.
+    static STEPS: std::cell::RefCell<Vec<&'static str>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// What the synth's controller was told its parameters are at, and the handler it was given.
+    static SHOWN: std::cell::RefCell<Vec<(ParamID, f64)>> = const { std::cell::RefCell::new(Vec::new()) };
+    static HANDLER: std::cell::RefCell<Option<ComPtr<IComponentHandler>>> = const { std::cell::RefCell::new(None) };
 }
 
 struct Stand {
@@ -51,6 +61,13 @@ struct Stand {
     noted: bool,
     /// The controller class it names, when not the synth's.
     controller: Option<TUID>,
+    /// It has a sidechain input; whether that is switched on, whether it is active, and whether
+    /// it was told to process since it last was not.
+    keyed: bool,
+    key_on: Cell<bool>,
+    active: Cell<bool>,
+    processing: Cell<bool>,
+    late: Cell<u32>,
 }
 
 impl Stand {
@@ -59,7 +76,7 @@ impl Stand {
     }
 
     fn naming(instrument: bool, noted: bool, controller: Option<TUID>) -> Stand {
-        Stand { instrument, held: Default::default(), gain: Cell::new(0.5), noted, controller }
+        Stand { instrument, held: Default::default(), gain: Cell::new(0.5), noted, controller, keyed: controller == Some(KEYED), key_on: Cell::new(controller == Some(KEYED)), active: Cell::new(false), processing: Cell::new(false), late: Cell::new(0) }
     }
 }
 
@@ -112,27 +129,40 @@ impl IComponentTrait for Stand {
         if is(MediaTypes_::kAudio, BusDirections_::kOutput) {
             1
         } else if is(MediaTypes_::kAudio, BusDirections_::kInput) {
-            i32::from(!self.instrument)
+            i32::from(!self.instrument) + i32::from(self.keyed)
         } else if is(MediaTypes_::kEvent, BusDirections_::kInput) {
             i32::from(self.instrument)
         } else {
             0
         }
     }
-    unsafe fn getBusInfo(&self, kind: MediaType, dir: BusDirection, _index: int32, bus: *mut BusInfo) -> tresult {
+    unsafe fn getBusInfo(&self, kind: MediaType, dir: BusDirection, index: int32, bus: *mut BusInfo) -> tresult {
         let Some(bus) = (unsafe { bus.as_mut() }) else { return kInvalidArgument };
         bus.mediaType = kind;
         bus.direction = dir;
-        bus.channelCount = if i64::from(kind) == MediaTypes_::kAudio as i64 { 2 } else { 16 };
+        bus.channelCount = if i64::from(kind) == MediaTypes_::kAudio as i64 { if index == 0 { 2 } else { 1 } } else { 16 };
         kResultOk
     }
     unsafe fn getRoutingInfo(&self, _in: *mut RoutingInfo, _out: *mut RoutingInfo) -> tresult {
         kResultFalse
     }
-    unsafe fn activateBus(&self, _kind: MediaType, _dir: BusDirection, _index: int32, _state: TBool) -> tresult {
+    unsafe fn activateBus(&self, _kind: MediaType, _dir: BusDirection, index: int32, state: TBool) -> tresult {
+        // As strict plugins do: no bus is switched while it is active.
+        if self.active.get() {
+            return kResultFalse;
+        }
+        if index == 1 {
+            self.key_on.set(state != 0);
+        }
         kResultOk
     }
-    unsafe fn setActive(&self, _state: TBool) -> tresult {
+    unsafe fn setActive(&self, state: TBool) -> tresult {
+        self.active.set(state != 0);
+        self.processing.set(false);
+        if self.instrument {
+            self.late.set(LATER.with(Cell::get));
+            STEPS.with_borrow_mut(|steps| steps.push(if state != 0 { "start" } else { "stop" }));
+        }
         kResultOk
     }
     unsafe fn setState(&self, state: *mut IBStream) -> tresult {
@@ -166,12 +196,17 @@ impl IAudioProcessorTrait for Stand {
         kResultOk
     }
     unsafe fn getLatencySamples(&self) -> uint32 {
-        if self.instrument { 0 } else { LATE }
+        if self.instrument { self.late.get() } else { LATE }
     }
-    unsafe fn setupProcessing(&self, _setup: *mut ProcessSetup) -> tresult {
+    unsafe fn setupProcessing(&self, setup: *mut ProcessSetup) -> tresult {
+        if self.instrument {
+            let file = unsafe { i64::from((*setup).processMode) } == i64::from(ProcessModes_::kOffline);
+            STEPS.with_borrow_mut(|steps| steps.push(if file { "file" } else { "heard" }));
+        }
         kResultOk
     }
-    unsafe fn setProcessing(&self, _state: TBool) -> tresult {
+    unsafe fn setProcessing(&self, state: TBool) -> tresult {
+        self.processing.set(state != 0);
         kResultOk
     }
     unsafe fn process(&self, data: *mut ProcessData) -> tresult {
@@ -181,6 +216,16 @@ impl IAudioProcessorTrait for Stand {
             let frames = data.numSamples as usize;
             let out: &AudioBusBuffers = &*data.outputs;
             let (l, r) = (*out.__field0.channelBuffers32, *out.__field0.channelBuffers32.add(1));
+            if self.keyed {
+                let (input, key): (&AudioBusBuffers, &AudioBusBuffers) = (&*data.inputs, &*data.inputs.add(1));
+                let (a, k) = (*input.__field0.channelBuffers32, key.__field0.channelBuffers32);
+                let right = self.active.get() && self.processing.get() && data.numInputs == 2 && k.is_null() != self.key_on.get();
+                for i in 0..frames {
+                    *l.add(i) = if !right { 9.0 } else { *a.add(i) + if k.is_null() { 0.0 } else { *(*k).add(i) } };
+                    *r.add(i) = *l.add(i);
+                }
+                return kResultOk;
+            }
             if !self.instrument {
                 let input: &AudioBusBuffers = &*data.inputs;
                 let (a, b) = (*input.__field0.channelBuffers32, *input.__field0.channelBuffers32.add(1));
@@ -194,6 +239,8 @@ impl IAudioProcessorTrait for Stand {
                 }
                 return kResultOk;
             }
+            // Its level goes out as a parameter it reports.
+            assert!(report(data.outputParameterChanges, 0.75, frames as int32 - 1));
             // The parameter changes, each point noted; the gain's are played at their frames.
             let mut gains = Vec::new();
             CHANGED.with_borrow_mut(Vec::clear);
@@ -261,7 +308,23 @@ struct Controller {
 }
 
 impl Class for Controller {
-    type Interfaces = (IEditController,);
+    type Interfaces = (IEditController, IMidiMapping);
+}
+
+/// The parameters the synth wants the pitch wheel and channel pressure as.
+const WHEEL: ParamID = 21;
+const PRESSED: ParamID = 22;
+
+impl IMidiMappingTrait for Controller {
+    unsafe fn getMidiControllerAssignment(&self, _bus: int32, _channel: i16, number: CtrlNumber, id: *mut ParamID) -> tresult {
+        let found = match i64::from(number) {
+            n if n == i64::from(ControllerNumbers_::kPitchBend) => WHEEL,
+            n if n == i64::from(ControllerNumbers_::kAfterTouch) => PRESSED,
+            _ => return kResultFalse,
+        };
+        unsafe { *id = found };
+        kResultOk
+    }
 }
 
 impl IPluginBaseTrait for Controller {
@@ -330,10 +393,16 @@ impl IEditControllerTrait for Controller {
     unsafe fn getParamNormalized(&self, _id: ParamID) -> ParamValue {
         0.25
     }
-    unsafe fn setParamNormalized(&self, _id: ParamID, _value: ParamValue) -> tresult {
+    unsafe fn setParamNormalized(&self, id: ParamID, value: ParamValue) -> tresult {
+        SHOWN.with_borrow_mut(|shown| shown.push((id, value)));
+        // As some do, it answers with an edit: one the host must not hand back to the sound.
+        if let Some(handler) = HANDLER.with_borrow(Clone::clone) {
+            unsafe { handler.performEdit(id, value) };
+        }
         kResultOk
     }
-    unsafe fn setComponentHandler(&self, _handler: *mut IComponentHandler) -> tresult {
+    unsafe fn setComponentHandler(&self, handler: *mut IComponentHandler) -> tresult {
+        HANDLER.set(unsafe { ComRef::from_raw(handler) }.map(|handler| handler.to_com_ptr()));
         kResultOk
     }
     unsafe fn createView(&self, _name: FIDString) -> *mut IPlugView {
@@ -546,6 +615,7 @@ impl IPluginFactoryTrait for Factory {
             w if w == SYNTH.map(byte) => (true, Some(CONTROLLER)),
             w if w == HALF.map(byte) => (false, None),
             w if w == BROKEN_PARAMS.map(byte) => (false, Some(CRASHING_CONTROLLER)),
+            w if w == KEYED.map(byte) => (false, Some(KEYED)),
             _ => return kInvalidArgument,
         };
         let stand = ComWrapper::new(Stand::naming(instrument, false, controller));
@@ -576,6 +646,44 @@ fn module() -> Arc<Module> {
 
 fn copy(cid: &TUID, state: &[u8]) -> Box<dyn Played> {
     load(Path::new("stand.vst3"), &hex(&cid.map(|b| b as std::ffi::c_char)), state, 48000.0, 512).unwrap()
+}
+
+#[test]
+fn a_bundle_a_copy_was_made_from_stays_loaded() {
+    let factory = || ComWrapper::new(Factory { noted: false, crashes: false }).to_com_ptr::<IPluginFactory>().unwrap();
+    let own = Module::with_factory(factory(), Path::new("own.vst3"), None).unwrap();
+    let real = Module::with_factory(factory(), Path::new("real.vst3"), Some(Box::new(Staying))).unwrap();
+    let (gone, held) = (Arc::downgrade(&own), Arc::downgrade(&real));
+    for module in [&own, &real, &real] {
+        keep(module);
+    }
+    drop((own, real));
+    assert!(gone.upgrade().is_none(), "part of this program: nothing to keep");
+    assert_eq!(held.strong_count(), 1, "kept, once");
+}
+
+struct Staying;
+
+impl Binary for Staying {
+    fn exit(&self) {}
+}
+
+#[test]
+fn a_plugin_that_says_it_was_edited_is_heard_once() {
+    let handler = ComWrapper::new(Handler { edits: Arc::default(), asked: Arc::default(), telling: Arc::default() });
+    let (one, two) = (handler.to_com_ptr::<IComponentHandler>().unwrap(), handler.to_com_ptr::<IComponentHandler2>().unwrap());
+    let _ = crate::take_edited();
+    // SAFETY: as a controller calls them.
+    unsafe {
+        two.setDirty(0);
+        one.beginEdit(1);
+        one.performEdit(1, 0.5);
+        assert!(!crate::take_edited(), "a value on its way is no edit yet");
+        one.endEdit(1);
+        assert!(crate::take_edited() && !crate::take_edited());
+        two.setDirty(1);
+        assert!(crate::take_edited() && !crate::take_edited());
+    }
 }
 
 #[test]
@@ -669,6 +777,122 @@ fn an_effect_works_on_what_it_is_handed_and_says_how_late_it_is() {
         assert!(l.iter().all(|x| (*x - 0.4).abs() < 1e-6) && r.iter().all(|x| (*x + 0.2).abs() < 1e-6));
     }
     assert_eq!(half.latency(), LATE as usize);
+}
+
+#[test]
+fn a_sidechain_input_is_switched_on_and_off_and_heard_for_the_block_it_is_handed_for() {
+    let _module = module();
+    let mut keyed = copy(&KEYED, &[]);
+    assert!(keyed.takes_key() && !copy(&HALF, &[]).takes_key() && copy(&HALF, &[]).key_switch().is_none());
+    let play = |keyed: &mut Box<dyn Played>, key: bool| {
+        let (mut l, mut r) = (vec![0.5f32; 32], vec![0.5f32; 32]);
+        if key {
+            keyed.key(&[0.2; 32], &[0.4; 32]);
+        }
+        keyed.process(&[], &Transport::default(), &mut l, &mut r);
+        assert!(l.iter().all(|x| *x == l[0]));
+        (l[0] * 1000.0).round()
+    };
+    // It comes with its sidechain input on, as some do, and is told that it is off.
+    assert_eq!((play(&mut keyed, false), play(&mut keyed, true)), (500.0, 500.0), "off, nothing of it is heard");
+    for _ in 0..2 {
+        keyed.key_switch().unwrap()(true);
+        assert_eq!((play(&mut keyed, true), play(&mut keyed, false)), (800.0, 500.0), "on, a mono input gets the mix of both sides");
+        keyed.key_switch().unwrap()(false);
+        assert_eq!(play(&mut keyed, true), 500.0);
+    }
+}
+
+/// The synth, and a block played on it: the parameter changes it was handed.
+fn synth_and_block() -> (Box<dyn Played>, impl Fn(&mut Box<dyn Played>, &[Note]) -> Vec<(ParamID, int32, f64)>) {
+    let play = |synth: &mut Box<dyn Played>, notes: &[Note]| {
+        let (mut l, mut r) = (vec![0.0f32; 32], vec![0.0f32; 32]);
+        synth.process(notes, &Transport::default(), &mut l, &mut r);
+        CHANGED.with_borrow(Clone::clone)
+    };
+    (copy(&SYNTH, &[]), play)
+}
+
+#[test]
+fn a_plugin_that_says_it_is_later_now_is_restarted_and_asked_again() {
+    let _module = module();
+    let (synth, _) = synth_and_block();
+    let (late, instance) = (synth.late().unwrap(), crate::vst3::instance(synth.handle()).unwrap());
+    let handler = HANDLER.with_borrow(Clone::clone).unwrap();
+    let ask = |flags| assert_eq!(unsafe { handler.restartComponent(flags as int32) }, kResultOk);
+    let steps = || STEPS.with_borrow_mut(std::mem::take);
+    assert_eq!((steps(), synth.latency()), (vec!["heard", "start"], 0));
+    LATER.set(480);
+    ask(RestartFlags_::kLatencyChanged);
+    assert!(steps().is_empty(), "not in the middle of its own call");
+    let _ = crate::take_late();
+    instance.idle();
+    assert_eq!((steps(), late.load(Ordering::SeqCst), synth.latency()), (vec!["stop", "start"], 480, 480));
+    assert!(crate::take_late(), "the mixer hears of it");
+    // Asked at every step of a knob it is not restarted at each, but the last is seen to.
+    LATER.set(960);
+    ask(RestartFlags_::kLatencyChanged);
+    instance.idle();
+    assert_eq!((steps(), synth.latency()), (vec![], 480));
+    std::thread::sleep(std::time::Duration::from_millis(320));
+    instance.idle();
+    assert_eq!((steps(), synth.latency()), (vec!["stop", "start"], 960));
+    // One that says so for nothing is restarted once for it, and then plays on.
+    for expected in [vec!["stop", "start"], vec![]] {
+        std::thread::sleep(std::time::Duration::from_millis(320));
+        ask(RestartFlags_::kLatencyChanged);
+        instance.idle();
+        assert_eq!(steps(), expected);
+    }
+}
+
+#[test]
+fn a_plugin_played_into_a_file_is_told_so() {
+    let _module = module();
+    let (mut synth, play) = synth_and_block();
+    STEPS.with_borrow_mut(Vec::clear);
+    LATER.set(64);
+    synth.for_file().unwrap()();
+    assert_eq!((STEPS.with_borrow_mut(std::mem::take), synth.latency()), (vec!["stop", "file", "start"], 64));
+    play(&mut synth, &[]);
+}
+
+#[test]
+fn the_wheel_and_the_pressure_reach_a_plugin_as_the_parameters_it_names() {
+    let _module = module();
+    let (mut synth, play) = synth_and_block();
+    let touch = |at, vel, touch| Note { at, key: 0, vel, note_id: -1, touch };
+    let got = play(&mut synth, &[touch(0, 1.0, Touch::Bend), touch(8, 0.5, Touch::ChannelPressure), touch(20, -1.0, Touch::Bend)]);
+    assert_eq!(got, [(WHEEL, 0, 1.0), (WHEEL, 19, 1.0), (WHEEL, 20, 0.0), (PRESSED, 7, 0.0), (PRESSED, 8, 0.5)]);
+    assert!(play(&mut synth, &[]).is_empty());
+}
+
+#[test]
+fn the_controller_is_told_what_the_automation_and_the_meters_do() {
+    let _module = module();
+    let (mut synth, play) = synth_and_block();
+    let instance = crate::vst3::instance(synth.handle()).unwrap();
+    SHOWN.with_borrow_mut(Vec::clear);
+    synth.automate(&[Change { id: GAIN, at: 0, value: 0.25 }, Change { id: GAIN, at: 9, value: 0.5 }]);
+    play(&mut synth, &[]);
+    assert!(SHOWN.with_borrow(Vec::is_empty), "never on the audio thread");
+    instance.idle();
+    assert_eq!(SHOWN.with_borrow_mut(std::mem::take), [(GAIN, 0.5), (METER, 0.75)], "each where it was left");
+    assert!(play(&mut synth, &[]).is_empty(), "what the controller answers is no edit");
+}
+
+#[test]
+fn a_preset_that_sets_more_parameters_than_a_block_holds_arrives_whole() {
+    let _module = module();
+    let (mut synth, play) = synth_and_block();
+    let handler = HANDLER.with_borrow(Clone::clone).unwrap();
+    for id in 100..1300 {
+        unsafe { handler.performEdit(id, f64::from(id) / 2000.0) };
+    }
+    let mut got: Vec<_> = (0..5).flat_map(|_| play(&mut synth, &[])).collect();
+    got.sort_by_key(|(id, ..)| *id);
+    assert_eq!(got, (100..1300).map(|id| (id, 0, f64::from(id) / 2000.0)).collect::<Vec<_>>());
+    assert!(play(&mut synth, &[]).is_empty());
 }
 
 #[test]
@@ -809,4 +1033,172 @@ fn a_plugin_whose_controller_crashes_telling_its_parameters_does_not_load() {
     assert!(error.contains("was stopped after"), "{error}");
     // The crashed copy is left as it is: nothing lets go of what it holds outside the guard.
     assert!(!BROKEN_RELEASED.load(Ordering::SeqCst));
+}
+
+/// What an installed plugin does with a sidechain: `LC_KEYED` names it as `path|class id`, and
+/// `LC_KEYED_SET` the parameters to set first, as `name=0..1;…`. Prints whether it has the
+/// input, its parameters (those that look to be about it, or all with `LC_KEYED_ALL`), and how loud a
+/// steady tone comes out of it while a hit on the sidechain sounds and while it does not, the
+/// input off and on. The hit is as high as the tone: some plugins only duck what is hit.
+/// `LC_KEYED_SAVE` names a file to leave its state in, with those parameters set.
+#[test]
+#[ignore = "loads an installed plugin"]
+fn an_installed_plugin_hears_its_sidechain() {
+    let Ok(which) = std::env::var("LC_KEYED") else { return };
+    let (path, id) = which.split_once('|').expect("path|class id");
+    let rate: f32 = std::env::var("LC_KEYED_RATE").ok().and_then(|rate| rate.parse().ok()).unwrap_or(48000.0);
+    let mut plugin = load(Path::new(path), id, &[], rate, 512).unwrap();
+    println!("sidechain input: {}", plugin.takes_key());
+    let params = plugin.params();
+    let wanted = ["side", "chain", "sc ", "key", "extern", "trig", "detect"];
+    for param in params.iter().filter(|param| std::env::var_os("LC_KEYED_ALL").is_some() || wanted.iter().any(|word| param.name.to_lowercase().contains(word))) {
+        println!("  {} ({} steps, {}{})", param.name, param.steps, param.normal_default, if param.automatable { "" } else { ", not to be automated" });
+    }
+    let set: Vec<Change> = std::env::var("LC_KEYED_SET")
+        .unwrap_or_default()
+        .split(';')
+        .filter_map(|one| one.split_once('='))
+        .map(|(name, value)| {
+            let param = params.iter().find(|param| param.name == name).unwrap_or_else(|| panic!("no parameter {name}"));
+            Change { id: param.id, at: 0, value: value.parse().unwrap() }
+        })
+        .collect();
+    plugin.automate(&set);
+    // Some go on getting ready after they are loaded: `LC_KEYED_WAIT`, in seconds.
+    let wait = std::env::var("LC_KEYED_WAIT").ok().and_then(|secs| secs.parse().ok()).unwrap_or(0.0);
+    std::thread::sleep(std::time::Duration::from_secs_f32(wait));
+    let tone = |frame: usize, hz: f32, level: f32| (frame as f32 / rate * hz * std::f32::consts::TAU).sin() * level;
+    let mut at = 0;
+    for on in [false, false, false, true, false, true] {
+        if let Some(switch) = plugin.key_switch() {
+            switch(on);
+        }
+        // Two seconds, the kick on for each other quarter; the first half second is left to settle.
+        let mut heard = [(0.0f64, 0usize); 2];
+        let (mut broken, mut peak) = (0usize, 0.0f32);
+        for block in 0..188 {
+            let mut l: Vec<f32> = (0..512).map(|i| tone(at + i, 440.0, 0.25)).collect();
+            let mut r = l.clone();
+            let kick = block / 24 % 2 == 0;
+            let key: Vec<f32> = (0..512).map(|i| if kick { tone(at + i, 440.0, 0.9) } else { 0.0 }).collect();
+            plugin.key(&key, &key);
+            // The song goes on at 120: some follow where it is, not what they hear.
+            let quarters = at as f64 / f64::from(rate) * 2.0;
+            let now = Transport { playing: true, samples: at as i64, quarters, bar_start: (quarters / 4.0).floor() * 4.0, tempo: 120.0, ..Transport::default() };
+            plugin.process(&[], &now, &mut l, &mut r);
+            at += 512;
+            broken += l.iter().chain(&r).filter(|x| !x.is_finite()).count();
+            peak = l.iter().chain(&r).fold(peak, |peak, x| peak.max(x.abs()));
+            // The first blocks of each stretch are on their way (attack, release, look-ahead).
+            if block >= 48 && block % 24 >= 14 {
+                let sum = &mut heard[usize::from(kick)];
+                sum.0 += l.iter().map(|x| f64::from(*x).powi(2)).sum::<f64>();
+                sum.1 += l.len();
+            }
+        }
+        let [quiet, kicked] = heard.map(|(sum, count)| 10.0 * (sum / count as f64).max(1e-14).log10());
+        println!("input {}: {quiet:.1} dB between kicks, {kicked:.1} dB under one, peak {peak:.2}, {broken} not numbers", if on { "on " } else { "off" });
+    }
+    if let Some(file) = std::env::var_os("LC_KEYED_SAVE") {
+        std::fs::write(file, plugin.save().unwrap()).unwrap();
+    }
+}
+
+/// Lets what a plugin left on this thread's message queue run, as the app's own loop does.
+#[cfg(windows)]
+fn messages() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{DispatchMessageW, MSG, PM_REMOVE, PeekMessageW};
+    for _ in 0..500 {
+        // SAFETY: this thread's own queue, into a message of ours.
+        unsafe {
+            let mut next: MSG = std::mem::zeroed();
+            if PeekMessageW(&mut next, std::ptr::null_mut(), 0, 0, PM_REMOVE) == 0 {
+                return;
+            }
+            DispatchMessageW(&next);
+        }
+    }
+}
+
+/// An installed plugin of any kind through a whole session: `LC_LIVED` is its file, a `|` and its
+/// id. It plays while every parameter it has is moved, is asked its state, made again from that,
+/// and played into a file. Says what it asked of the host on the way.
+#[test]
+#[cfg(windows)]
+#[ignore = "loads an installed plugin"]
+fn an_installed_plugin_lives_through_a_session() {
+    let Ok(which) = std::env::var("LC_LIVED") else { return };
+    let (path, id) = which.split_once('|').expect("path|id");
+    let old = path.to_lowercase().ends_with(".dll");
+    let make = |state: &[u8]| {
+        if old { crate::vst2::load(Path::new(path), id, state, 48000.0, 512) } else { load(Path::new(path), id, state, 48000.0, 512) }.unwrap()
+    };
+    let (mut at, mut broken, mut peak) = (0usize, 0usize, 0.0f32);
+    let mut play = |plugin: &mut Box<dyn Played>, blocks: usize| {
+        for _ in 0..blocks {
+            let mut l: Vec<f32> = (0..512).map(|i| ((at + i) as f32 / 48000.0 * 220.0 * std::f32::consts::TAU).sin() * 0.25).collect();
+            let mut r = l.clone();
+            let quarters = at as f64 / 24000.0;
+            let note = |vel| Note { at: 0, key: 60, vel, note_id: 1, touch: Touch::Key };
+            let notes: &[Note] = match at / 512 % 40 {
+                0 => &[note(0.8)],
+                30 => &[note(0.0)],
+                _ => &[],
+            };
+            plugin.process(notes, &Transport { playing: true, samples: at as i64, quarters, bar_start: (quarters / 4.0).floor() * 4.0, ..Transport::default() }, &mut l, &mut r);
+            at += 512;
+            broken += l.iter().chain(&r).filter(|x| !x.is_finite()).count();
+            peak = l.iter().chain(&r).fold(peak, |peak, x| peak.max(x.abs()));
+            messages();
+            crate::idle();
+        }
+    };
+    let mut plugin = make(&[]);
+    let first = plugin.latency();
+    play(&mut plugin, 60);
+    let _ = (crate::take_late(), crate::take_edited());
+    let (params, mut later, mut most) = (plugin.params(), 0, plugin.latency());
+    let moved: Vec<_> = params.iter().filter(|param| param.automatable && !param.name.starts_with("MIDI CC")).take(300).collect();
+    for param in &moved {
+        for value in [1.0, 0.0, param.normal_default as f32] {
+            plugin.automate(&[Change { id: param.id, at: 0, value }]);
+            play(&mut plugin, 1);
+        }
+        later += usize::from(crate::take_late());
+        most = most.max(plugin.latency());
+    }
+    std::thread::sleep(std::time::Duration::from_millis(320));
+    play(&mut plugin, 30);
+    let (last, edited) = (plugin.latency(), crate::take_edited());
+    let state = plugin.save();
+    let mut again = make(state.as_deref().unwrap_or(&[]));
+    play(&mut again, 30);
+    let same = again.latency() == last;
+    if let Some(tell) = again.for_file() {
+        tell();
+    }
+    play(&mut again, 30);
+    let stopped = [&plugin, &again].iter().any(|plugin| crate::stopped(plugin.handle()).is_some());
+    println!(
+        "lived: params {} late {first}>{last} most {most} later {later} edited {edited} state {} same {same} file {} peak {peak:.2} broken {broken} stopped {stopped}",
+        moved.len(),
+        state.map_or(-1, |state| state.len() as i64),
+        again.latency(),
+    );
+    drop((plugin, again));
+    play_nothing();
+    use std::io::Write as _;
+    let _ = std::io::stdout().flush();
+    // Out as the app goes: the usual way runs every plugin's unloading code after its threads.
+    crate::leave(0)
+}
+
+/// Lets what was let go of finish.
+#[cfg(windows)]
+fn play_nothing() {
+    for _ in 0..20 {
+        messages();
+        crate::idle();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
 }

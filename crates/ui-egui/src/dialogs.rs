@@ -213,6 +213,16 @@ pub(crate) fn ask_jobs(app: &mut LoopcraftApp, id: &str, params: Value) {
     (app.pending.jobs, app.pending.replace) = (Some((id.to_owned(), params)), None);
 }
 
+/// Says that nothing is being recorded, and why (the status): the song would else play on as if it were.
+pub(crate) fn tell_not_recorded(app: &mut LoopcraftApp) {
+    let prompt = StandardPrompt::custom(app.status.clone())
+        .title("Nothing was recorded")
+        .button(PromptChoice::Cancel, "OK")
+        .automation_key("notRecorded")
+        .answer_key(PromptChoice::Cancel, "ok");
+    app.dialogs.open(prompt);
+}
+
 /// Asks about unsaved work before `id` throws it away: Save, Don't Save or Cancel.
 pub(crate) fn ask_unsaved(app: &mut LoopcraftApp, id: &str, params: Value) {
     let scope = if id == "file.exit" { CloseScope::Quit } else { CloseScope::Close };

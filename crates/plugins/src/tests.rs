@@ -17,6 +17,7 @@ use clap_sys::events::{
     clap_event_param_value, clap_event_transport,
 };
 use clap_sys::ext::gui::{CLAP_EXT_GUI, clap_gui_resize_hints, clap_host_gui, clap_plugin_gui, clap_window};
+use clap_sys::ext::audio_ports::{CLAP_EXT_AUDIO_PORTS, clap_audio_port_info, clap_plugin_audio_ports};
 use clap_sys::ext::params::{
     CLAP_EXT_PARAMS, CLAP_PARAM_IS_AUTOMATABLE, CLAP_PARAM_IS_HIDDEN, CLAP_PARAM_IS_READONLY, CLAP_PARAM_IS_STEPPED, CLAP_PARAM_RESCAN_ALL, clap_host_params,
     clap_param_info, clap_plugin_params,
@@ -56,12 +57,13 @@ const fn descriptor(id: &'static CStr, name: &'static CStr, features: &'static [
     }
 }
 
-static DESCRIPTORS: Sync<[clap_plugin_descriptor; 5]> = Sync([
+static DESCRIPTORS: Sync<[clap_plugin_descriptor; 6]> = Sync([
     descriptor(c"test.synth", c"Synth", INSTRUMENT),
     descriptor(c"test.half", c"Half", EFFECT),
     descriptor(c"test.crash", c"Crash", EFFECT),
     descriptor(c"test.params-crash", c"Params crash", EFFECT),
     descriptor(c"test.extension-crash", c"Extension crash", EFFECT),
+    descriptor(c"test.keyed", c"Keyed", EFFECT),
 ]);
 
 /// A stand-in's own memory: which it is, the keys it holds and its gain, and its host.
@@ -85,7 +87,7 @@ static DESTROYED: AtomicU32 = AtomicU32::new(0);
 /// The serial of the host each stand-in that crashes as it starts was given, noted as it
 /// crashed: the params-crash one (3) in `get_info`, the extension-crash one (4) asked for
 /// its parameters' extension.
-static CRASHED_HOSTS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+static CRASHED_HOSTS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 /// The times a stand-in was destroyed while its editor still existed.
 static DESTROYED_WITH_EDITOR: AtomicU32 = AtomicU32::new(0);
 /// The times a stand-in was told to stop processing on a thread its host says is not the audio thread.
@@ -154,6 +156,17 @@ unsafe extern "C" fn process(plugin: *const clap_plugin, p: *const clap_process)
             for i in 0..frames {
                 *l.add(i) = *a.add(i) * 0.5;
                 *r.add(i) = *b.add(i) * 0.5;
+            }
+            return CLAP_PROCESS_CONTINUE;
+        }
+        if s.which == 5 {
+            // Its sound with its sidechain, the second of its three inputs, added.
+            let inputs = std::slice::from_raw_parts(p.audio_inputs, p.audio_inputs_count as usize);
+            let side = |port: usize, side: usize, i: usize| *(*inputs[port].data32.add(side)).add(i);
+            let right = inputs.iter().map(|port| port.channel_count).collect::<Vec<_>>() == [2, 2, 1];
+            for i in 0..frames {
+                *l.add(i) = if right { side(0, 0, i) + side(1, 0, i) + side(2, 0, i) } else { 9.0 };
+                *r.add(i) = if right { side(0, 1, i) + side(1, 1, i) } else { 9.0 };
             }
             return CLAP_PROCESS_CONTINUE;
         }
@@ -314,6 +327,16 @@ unsafe extern "C" fn param_info(plugin: *const clap_plugin, index: u32, info: *m
 static PARAMS: clap_plugin_params =
     clap_plugin_params { count: Some(param_count), get_info: Some(param_info), get_value: None, value_to_text: None, text_to_value: None, flush: None };
 
+unsafe extern "C" fn port_count(_: *const clap_plugin, input: bool) -> u32 {
+    if input { 3 } else { 1 }
+}
+unsafe extern "C" fn port_info(_: *const clap_plugin, index: u32, _: bool, info: *mut clap_audio_port_info) -> bool {
+    unsafe { (*info).channel_count = if index < 2 { 2 } else { 1 } };
+    true
+}
+/// The inputs of the stand-in with a sidechain.
+static PORTS: clap_plugin_audio_ports = clap_plugin_audio_ports { count: Some(port_count), get: Some(port_info) };
+
 unsafe extern "C" fn extension(plugin: *const clap_plugin, id: *const c_char) -> *const c_void {
     let id = unsafe { CStr::from_ptr(id) };
     let s = unsafe { stand(plugin) };
@@ -321,7 +344,9 @@ unsafe extern "C" fn extension(plugin: *const clap_plugin, id: *const c_char) ->
         CRASHED_HOSTS[4].store(clap::host_serial(s.host), Ordering::SeqCst);
         unsafe { (16 as *mut u8).write_volatile(1) };
     }
-    if id == CLAP_EXT_PARAMS {
+    if s.which == 5 && id == CLAP_EXT_AUDIO_PORTS {
+        (&raw const PORTS).cast()
+    } else if id == CLAP_EXT_PARAMS {
         (&raw const PARAMS).cast()
     } else if id == CLAP_EXT_STATE {
         (&raw const STATE).cast()
@@ -333,7 +358,7 @@ unsafe extern "C" fn extension(plugin: *const clap_plugin, id: *const c_char) ->
 }
 
 unsafe extern "C" fn count(_: *const clap_plugin_factory) -> u32 {
-    5
+    6
 }
 unsafe extern "C" fn get(_: *const clap_plugin_factory, i: u32) -> *const clap_plugin_descriptor {
     DESCRIPTORS.0.get(i as usize).map_or(ptr::null(), |d| d as *const _)
@@ -398,7 +423,23 @@ fn load(id: &str, state: &[u8]) -> Box<dyn Played> {
 fn the_stand_ins_are_listed_with_what_they_are() {
     let lib = library();
     let listed: Vec<(&str, bool)> = lib.plugins.iter().map(|d| (d.id.as_str(), d.instrument)).collect();
-    assert_eq!(listed, vec![("test.synth", true), ("test.half", false), ("test.crash", false), ("test.params-crash", false), ("test.extension-crash", false)]);
+    assert_eq!(listed, vec![("test.synth", true), ("test.half", false), ("test.crash", false), ("test.params-crash", false), ("test.extension-crash", false), ("test.keyed", false)]);
+}
+
+#[test]
+fn a_sidechain_input_is_heard_for_the_block_it_is_handed_for() {
+    let _lib = library();
+    let mut keyed = load("test.keyed", &[]);
+    assert!(keyed.takes_key() && !load("test.half", &[]).takes_key());
+    for key in [true, false, true] {
+        let (mut l, mut r) = (vec![0.5f32; 32], vec![0.25f32; 32]);
+        if key {
+            keyed.key(&[0.125; 32], &[0.375; 32]);
+        }
+        keyed.process(&[], &Transport::default(), &mut l, &mut r);
+        let wanted = if key { (0.625, 0.625) } else { (0.5, 0.25) };
+        assert!(l.iter().zip(&r).all(|(l, r)| (*l, *r) == wanted), "{} {}", l[0], r[0]);
+    }
 }
 
 pub(super) fn check_staggered_releases(synth: &mut dyn Played) {

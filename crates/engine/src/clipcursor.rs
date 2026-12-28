@@ -51,7 +51,7 @@ fn cursor(s: &Session, p: &Value) -> Result<(Tick, usize)> {
 /// The clips under the cursor, with the rest of their groups. A track's frozen clips wait behind
 /// the audio that plays for them and are not at the cursor.
 fn under(s: &Session, (at, track): (Tick, usize), visible: bool) -> Vec<usize> {
-    let here = s.project.clips.iter().enumerate().filter(|(_, c)| c.track == track && !c.frozen_original() && (c.start..c.end()).contains(&at));
+    let here = s.project.clips.iter().enumerate().filter(|(_, c)| c.track == track && !c.hidden() && (c.start..c.end()).contains(&at));
     crate::workspace::grouped(&s.project, here.map(|(i, _)| i).collect(), visible)
 }
 

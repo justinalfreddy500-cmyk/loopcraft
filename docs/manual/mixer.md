@@ -21,6 +21,7 @@ From top to bottom of a strip:
 | Light | Mute. Right-click to solo. <kbd>Ctrl</kbd>+click to solo this track alone. <kbd>Alt</kbd>+click (or <kbd>Alt</kbd>+<kbd>S</kbd> for the selected track) to solo it with every track routed into or out of it, so a bus keeps its sources and its way to the master; do it again to end the solo |
 | First knob | Pan |
 | Second knob | Stereo width. Turn it clockwise to narrow toward 0% (mono) and counterclockwise to widen toward 200%. Hold <kbd>Shift</kbd> for fine adjustment. Hover to read the value or double-click to reset to 100% |
+| Small buttons beside the knobs | See [The small buttons](#the-small-buttons) |
 | Readout | The highest peak since the last reset, in dB. It turns red once the track has gone over 0 dB. Click to reset |
 | Fader and meter | Level. Drag; hold <kbd>Alt</kbd> for fine steps; double-click for 0 dB. With several tracks selected, the fader of any of them sets them all to the same level, as one undo step. Right-click for **Create automation clip**, **Link to controller…** and **Reset this track** |
 | Small knob and light at the foot | Routing from the selected track: see below |
@@ -28,6 +29,19 @@ From top to bottom of a strip:
 The master stays in view while the other strips scroll with the bar underneath. In **Compact**,
 the stereo width knob sits below pan. In **Wide** and **Large**, the two knobs sit side by side
 when they fit. If the pane is too short for the second knob, use **Stereo width** in the track menu.
+
+### The small buttons
+
+Beside the knobs (in **Wide** and **Large**, beside the light) each strip has five small buttons. One
+that changes the sound is boxed in blue while it does.
+
+| Button | What it does |
+|---|---|
+| Up and down arrows | Reverses the track's polarity |
+| Left and right arrows | Swaps left and right |
+| Plug | Switches all of the track's effects off, and on again. Each keeps its own switch and mix. Lit while the track has effects that play |
+| Clock | How late the track plays: **Reset**, in milliseconds, samples or beats, or as another track has it (at most 500 ms). The others wait for it no longer than before: this is a delay you hear |
+| Dot | Arms the track for recording; red while armed. The master has none |
 
 ## Routing, sends and sidechain
 
@@ -43,7 +57,14 @@ the bottom draw its routes.
     track instead (a group bus).
   - **Send to this track**: an ordinary send.
   - **Sidechain to this track**: the send is not heard; it keys the Compressor or Noise Gate on
-    that track when their **Detector** is set to sidechain.
+    that track when their **Detector** is set to sidechain, and reaches the installed plugins there
+    that have a sidechain input.
+
+The same sidechain is made from the plugin it is for: the arrow in the corner of its window ▸
+**Sidechain input** lists the mixer tracks, ticked while they are sent there. Pick one to send it,
+pick it again to stop. LoopCraft's own Compressor and Noise Gate are set to listen to it as you pick;
+an installed plugin has a switch of its own for that (*External*, *Ext SC*, *Side chain*…), in its
+window; some keep it in a panel that has to be open for it to count (*Expert*, in FabFilter Pro-C 2). A track the plugin's track already plays into is greyed: it would make a loop.
 
 Tracks stay in time with each other whatever is on them: when an effect delays its track (a
 [Maximizer that looks ahead](effects.md#look-ahead)), the mixer delays the other tracks, sends and
@@ -149,6 +170,7 @@ use <kbd>Page Up</kbd> or <kbd>Page Down</kbd>. See
 
 ## Known limits
 
-- Only the Compressor and the Noise Gate listen to a sidechain; the [Vocoder](effects.md#voice) takes its
-  carrier from one.
+- Of the built-in effects only the Compressor and the Noise Gate listen to a sidechain; the
+  [Vocoder](effects.md#voice) takes its carrier from one.
+- The sidechain belongs to the mixer track: two plugins on the same track hear the same one.
 - Levels and meters were checked by setting them and reading them back, not by ear.

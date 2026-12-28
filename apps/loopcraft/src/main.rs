@@ -17,6 +17,7 @@ use serde_json::json;
 
 mod audio_in;
 mod audio_out;
+mod best_driver;
 mod build_channel;
 mod build_flavor;
 mod launch_profile;
@@ -198,7 +199,7 @@ fn main() -> eframe::Result {
     if let Some(root) = launch.profile.root() {
         options.persistence_path = Some(root.join("egui-state"));
     }
-    eframe::run_native(
+    let ran = eframe::run_native(
         app_title,
         options,
         Box::new(move |cc| {
@@ -223,6 +224,8 @@ fn main() -> eframe::Result {
             app.attach_audio_recorder(Box::new(audio_in::CpalIn::new(input).with_clock(clock).with_waker(move || wake_in.wake())));
             app.attach_audio_settings(Box::new(audio.with_waker(move || wake_out.wake())));
             if !nightly {
+                // As FL Studio starts: the mixer, the piano roll and the channel rack over the desk.
+                app.session.view.floating.channel_rack = true;
                 app.session.view.floating.mixer = true;
                 app.session.view.floating.piano_roll = true;
             }
@@ -269,5 +272,9 @@ fn main() -> eframe::Result {
             }
             Ok(Box::new(app))
         }),
-    )
+    );
+    if ran.is_ok() {
+        loopcraft_plugins::leave(0);
+    }
+    ran
 }

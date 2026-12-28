@@ -925,6 +925,8 @@ fn hint_line(app: &LoopcraftApp, ctx: &egui::Context) -> (String, HintInk) {
     } else if let Some(hovered) = craft::ui::contract::tooltip::hovered_hint(ctx) {
         // The toolbar has one line. Keep the details after a tooltip heading visible here too.
         (hovered.lines().collect::<Vec<_>>().join(" "), HintInk::Shade(Shade::Normal))
+    } else if let Some(hint) = crate::playlist::takes::hint(ctx) {
+        (hint.to_string(), HintInk::Shade(Shade::Normal))
     } else {
         let time = crate::clock_time(app.session.secs_at(app.transport.tick));
         (time, HintInk::Shade(Shade::Faint))

@@ -36,7 +36,7 @@ use loopcraft_audio::ClickSound;
 use loopcraft_engine::prefs::{self, Tab};
 use loopcraft_engine::{COMMANDS, Theme};
 use loopcraft_midi::sync::SyncMessage;
-use loopcraft_project::PITCH_BEND;
+use loopcraft_project::{InputMonitor, PITCH_BEND, Project, RecordPoint, TrackInput};
 use serde_json::{Value, json};
 
 use crate::midi::{MidiEvent, MidiInputHost, MidiOutputHost};
@@ -751,120 +751,115 @@ pub(crate) fn watch_devices(app: &mut LoopcraftApp) {
     }
 }
 
-/// What the "Microphone input" menus offer: the input devices and how many channels the open one has.
+/// What the input menus offer: how many channels the sound card picked in the audio settings has.
 #[derive(Clone, Default)]
 pub(crate) struct InputChoices {
-    devices: Vec<String>,
     channels: usize,
-    outputs: Vec<String>,
 }
 
 pub(crate) fn input_choices(app: &mut LoopcraftApp) -> InputChoices {
-    let [outputs, devices, ..] = listed(&mut app.settings).clone();
     // Two are offered while the input has not said how many it has.
     let channels = app.rec.input.map_or(2, |input| usize::from(input.channels)).max(2);
-    InputChoices { devices, channels, outputs }
+    InputChoices { channels }
 }
 
-/// Every input that can be recorded from, in one list: each device's channels and its stereo pair,
-/// with the params of the `options.set` that picks it.
-pub(crate) fn input_list(app: &mut LoopcraftApp) -> Vec<(String, Value)> {
-    let choices = input_choices(app);
-    let mut list = Vec::new();
-    for name in &choices.devices {
-        for (words, channel, stereo) in [("In 1", 0, false), ("In 2", 1, false), ("In 1 - In 2", 0, true)] {
-            list.push((format!("{words} · {name}"), json!({"input_device": name, "input_channel": channel, "input_stereo": stereo})));
-        }
-    }
-    list
+/// An input in a few words. Which card it is on is the audio settings' to pick and to say.
+pub(crate) fn input_name(input: TrackInput) -> String {
+    let first = input.channel + 1;
+    if input.stereo { format!("In {first} - In {}", first + 1) } else { format!("In {first}") }
 }
 
-/// The "Microphone input" submenu, as picking an input on FL Studio's mixer: the device, then the
-/// channel or stereo pair of it. The params of the `options.set` picked. LoopCraft records one
-/// input at a time, so the choice holds for every track.
-pub(crate) fn input_menu(ui: &mut Ui, key: &str, choices: &InputChoices) -> Option<Value> {
-    let key = format!("{key}.micInput");
+/// Every input that can be recorded from, each alone and then in stereo pairs.
+pub(crate) fn input_list(app: &mut LoopcraftApp) -> Vec<TrackInput> {
+    let channels = input_choices(app).channels as u32;
+    let alone = (0..channels).map(|channel| TrackInput { channel, stereo: false });
+    alone.chain((0..channels.saturating_sub(1)).step_by(2).map(|channel| TrackInput { channel, stereo: true })).collect()
+}
+
+/// The input the preferences pick, for a track with none of its own.
+fn default_input() -> TrackInput {
+    let now = prefs::stored();
+    TrackInput { channel: now.input_channel, stereo: now.input_stereo }
+}
+
+/// What playlist track `track` records: its own input, or the preferences' while it is armed (but not
+/// one recorded inside the mixer, which records its own sound then).
+pub(crate) fn track_input(project: &Project, armed: Option<usize>, track: usize) -> Option<TrackInput> {
+    let own = project.tracks.get(track)?.input;
+    let default = armed == Some(track) && loopcraft_engine::recording::recorded_inside(project, track).is_none();
+    own.or_else(|| default.then(default_input))
+}
+
+/// The rows of an input menu: the stereo pairs of the sound card, then each input alone, `chosen`
+/// marked. The devices themselves are picked in the audio settings and nowhere else.
+pub(crate) fn input_rows(ui: &mut Ui, key: &str, choices: &InputChoices, chosen: Option<TrackInput>) -> Option<TrackInput> {
     let mut picked = None;
-    craft::ui::menu::Menu::submenu_row_keyed(ui, "Microphone input", key.clone(), true, None, |ui, _| {
-        picked = input_rows(ui, &key, choices, true);
-    });
-    picked
-}
-
-/// What is being recorded from, in a few words: the device and its channel or pair.
-pub(crate) fn input_label() -> String {
-    let now = prefs::stored();
-    let device = if now.input_device.is_empty() { "System default" } else { short_device(&now.input_device) };
-    let first = now.input_channel + 1;
-    // The channel comes first, so a narrow box still shows which one is picked.
-    if now.input_stereo { format!("In {first}+{} · {device}", first + 1) } else { format!("In {first} · {device}") }
-}
-
-/// A device's name in a few words. Windows names it "Kind (Model)": the kind says enough, unless
-/// it is just a port ("Line 1/2"), where the model does.
-fn short_device(name: &str) -> &str {
-    match name.split_once(" (") {
-        Some((kind, model)) if kind.starts_with("Line") || kind.starts_with("Input") => model.strip_suffix(')').unwrap_or(model),
-        Some((kind, _)) => kind,
-        None => name,
-    }
-}
-
-/// The device the master plays through, in a few words.
-pub(crate) fn output_label() -> String {
-    let now = prefs::stored();
-    let device = if now.output_device.is_empty() { "System default" } else { now.output_device.as_str() };
-    format!("{device} · 1-2")
-}
-
-/// The master's output menu: the stereo pair of each output device.
-pub(crate) fn output_rows(ui: &mut Ui, key: &str, choices: &InputChoices) -> Option<Value> {
-    let mut picked = None;
-    let now = prefs::stored();
-    for (n, (label, name)) in devices("System default", &choices.outputs).into_iter().enumerate() {
-        let on = name.as_str() == Some(now.output_device.as_str());
-        let item = craft::ui::menu::MenuItem::new(craft::keymap::mnemonic::literal(&format!("{label} - Out 1 - Out 2"))).radio_mark(on);
-        if item.automation_key(format!("{key}.device{n}")).show(ui).ran {
-            picked = Some(json!({"output_device": name}));
+    let mut row = |ui: &mut Ui, input: TrackInput, key: String| {
+        let item = craft::ui::menu::MenuItem::new(input_name(input)).radio_mark(chosen == Some(input));
+        if item.automation_key(key).show(ui).ran {
+            picked = Some(input);
         }
+    };
+    let _ = craft::ui::menu::MenuItem::heading("Mono").show(ui);
+    for first in 0..choices.channels {
+        row(ui, TrackInput { channel: first as u32, stereo: false }, format!("{key}.mono{first}"));
+    }
+    let _ = craft::ui::menu::MenuItem::heading("Stereo").show(ui);
+    for first in (0..choices.channels.saturating_sub(1)).step_by(2) {
+        row(ui, TrackInput { channel: first as u32, stereo: true }, format!("{key}.stereo{first}"));
     }
     picked
 }
 
-/// The rows of an input menu: the device, then the channel or stereo pair of it.
-pub(crate) fn input_rows(ui: &mut Ui, key: &str, choices: &InputChoices, chosen: bool) -> Option<Value> {
+/// The record points: each as `mixer.record` takes it, as its menu row says it, and in the few
+/// letters its button shows, all as in FL Studio.
+const RECORD_POINTS: [(RecordPoint, &str, &str, &str); 6] = [
+    (RecordPoint::External, "external", "External input only", "EXT"),
+    (RecordPoint::Mixer, "mixer", "External and mixer input", "MIX"),
+    (RecordPoint::Effects, "effects", "Post effects", "FX"),
+    (RecordPoint::Eq, "eq", "Post EQ", "EQ"),
+    (RecordPoint::Level, "level", "Post level and panning", "LVL"),
+    (RecordPoint::Track, "track", "Post track", "POST"),
+];
+
+/// A record point's name and its few letters.
+pub(crate) fn record_name(now: RecordPoint) -> (&'static str, &'static str) {
+    RECORD_POINTS.iter().find(|row| row.0 == now).map_or(("", ""), |row| (row.2, row.3))
+}
+
+/// Where a mixer track is recorded from, `now` marked: the point picked, as `mixer.record` takes it.
+pub(crate) fn record_rows(ui: &mut Ui, key: &str, now: RecordPoint) -> Option<&'static str> {
+    let _ = craft::ui::menu::MenuItem::heading("Record").show(ui);
     let mut picked = None;
-    {
-        let now = prefs::stored();
-        for (n, (label, name)) in devices("System default", &choices.devices).into_iter().enumerate() {
-            let on = name.as_str() == Some(now.input_device.as_str());
-            let item = craft::ui::menu::MenuItem::new(craft::keymap::mnemonic::literal(&label)).radio_mark(on);
-            if item.automation_key(format!("{key}.device{n}")).show(ui).ran {
-                picked = Some(json!({"input_device": name}));
-            }
-        }
-        craft::ui::display::Divider::horizontal().show(ui);
-        // Grouped as FL Studio groups them: the stereo pairs, then each input alone.
-        let channel = now.input_channel as usize;
-        let device = if now.input_device.is_empty() { "System default" } else { now.input_device.as_str() };
-        let _ = craft::ui::menu::MenuItem::heading(format!("{device} - stereo")).show(ui);
-        for first in (0..choices.channels.saturating_sub(1)).step_by(2) {
-            let on = chosen && now.input_stereo && channel == first;
-            let item = craft::ui::menu::MenuItem::new(format!("In {} - In {}", first + 1, first + 2)).radio_mark(on);
-            if item.automation_key(format!("{key}.stereo{first}")).show(ui).ran {
-                picked = Some(json!({"input_channel": first, "input_stereo": true}));
-            }
-        }
-        let _ = craft::ui::menu::MenuItem::heading(format!("{device} - mono")).show(ui);
-        for first in 0..choices.channels {
-            let on = chosen && !now.input_stereo && channel == first;
-            let item = craft::ui::menu::MenuItem::new(format!("In {}", first + 1)).radio_mark(on);
-            if item.automation_key(format!("{key}.mono{first}")).show(ui).ran {
-                picked = Some(json!({"input_channel": first, "input_stereo": false}));
-            }
+    for (point, id, label, _) in RECORD_POINTS {
+        if craft::ui::menu::MenuItem::new(label).radio_mark(point == now).automation_key(format!("{key}.record.{id}")).show(ui).ran {
+            picked = Some(id);
         }
     }
     picked
+}
+
+/// When a mixer track's input is heard through it, `now` marked, as FL Studio's input menu offers
+/// it: the mode picked, as `mixer.monitor` takes it.
+pub(crate) fn monitor_rows(ui: &mut Ui, key: &str, now: InputMonitor) -> Option<&'static str> {
+    let _ = craft::ui::menu::MenuItem::heading("Monitor external input").show(ui);
+    let mut picked = None;
+    for (mode, id, label) in [(InputMonitor::Off, "off", "Off"), (InputMonitor::Armed, "armed", "When armed"), (InputMonitor::On, "on", "On")] {
+        if craft::ui::menu::MenuItem::new(label).radio_mark(mode == now).automation_key(format!("{key}.monitor.{id}")).show(ui).ran {
+            picked = Some(id);
+        }
+    }
+    picked
+}
+
+/// The one menu that says where mixer track `insert` is recorded from and when its input is heard, as FL
+/// Studio shows it on the mixer track and on the playlist track linked to it: the command its pick runs.
+pub(crate) fn record_menu(ui: &mut Ui, key: &str, project: &Project, armed: Option<usize>, insert: usize) -> Option<(&'static str, Value)> {
+    let monitor = project.mixer.get(insert).map(|strip| strip.monitor).unwrap_or_default();
+    let point = record_rows(ui, key, loopcraft_engine::recording::record_point(project, armed, insert));
+    let mode = monitor_rows(ui, key, monitor);
+    let record = point.map(|point| ("mixer.record", json!({"insert": insert, "point": point})));
+    record.or_else(|| mode.map(|mode| ("mixer.monitor", json!({"insert": insert, "mode": mode}))))
 }
 
 /// The Rescan button of the device tabs: whether it was pressed.
@@ -900,13 +895,20 @@ fn tracks(app: &LoopcraftApp, current: &Value, key: &str, zero: &str) -> Vec<(St
 
 fn audio_page(app: &mut LoopcraftApp, ui: &mut Ui, current: &Value) {
     let listed = listed(&mut app.settings);
-    let (outputs, inputs) = (devices("System default", &listed[0]), devices("System default", &listed[1]));
-    choice_row(app, ui, "settings.audio.output", "Output device", "output_device", current, &outputs, "The device LoopCraft plays through");
+    let (mut outputs, mut inputs) = (devices("Automatic (best driver)", &listed[0]), devices("Automatic (same as output)", &listed[1]));
+    for list in [&mut outputs, &mut inputs] {
+        list.insert(1, (prefs::SYSTEM_DEVICE.into(), json!(prefs::SYSTEM_DEVICE)));
+    }
     choice_row(app, ui, "settings.audio.input", "Input device", "input_device", current, &inputs, "The device audio is recorded from");
+    choice_row(app, ui, "settings.audio.output", "Output device", "output_device", current, &outputs, "The device LoopCraft plays through. Automatic: the ASIO driver of the audio interface that is connected, else the system's device");
     let sizes = numbers(&[0, 64, 128, 256, 512, 1024, 2048, 4096], "Device default", "frames");
     choice_row(app, ui, "settings.audio.buffer", "Buffer size", "buffer_size", current, &sizes, "Smaller is more immediate, larger is safer from crackle");
     let rates = numbers(&[0, 44100, 48000, 88200, 96000], "Device default", "Hz");
     choice_row(app, ui, "settings.audio.rate", "Sample rate", "sample_rate", current, &rates, "The rate asked of the device; it may offer only its own");
+    let hint = "Instruments play on several processor cores at once. Turn it off if a plugin misbehaves; what you hear is the same";
+    lamp_row(app, ui, "settings.audio.threadedGenerators", "Multithreaded generator processing", "threaded_generators", current, hint);
+    let hint = "The effects of the mixer tracks are worked out on several processor cores at once. Turn it off if a plugin misbehaves; what you hear is the same";
+    lamp_row(app, ui, "settings.audio.threadedMixer", "Multithreaded mixer processing", "threaded_mixer", current, hint);
 
     opened(app, ui);
     // A version without an audio input (the web) has nothing to record or monitor.

@@ -296,6 +296,10 @@ pub struct AudioProps {
     /// frozen). The clip of that channel carries it, and so do the clips it stands for, which
     /// stay in the project muted until the track is unfrozen ([`Clip::frozen_original`]).
     pub frozen: u32,
+    /// A whole take kept aside while pieces of it and of the other takes of its group play:
+    /// silent, and shown under its track instead of in its lane.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub take: bool,
     /// Whether this automation placement has its own length. Absent in older files and on other clip types.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub automation_trimmed: Option<bool>,
@@ -321,6 +325,7 @@ impl Default for AudioProps {
             fine: 0.0,
             keep_length: false,
             frozen: 0,
+            take: false,
             automation_trimmed: None,
             automation_tail: None,
         }
@@ -860,6 +865,11 @@ impl Clip {
     pub fn frozen_original(&self) -> bool {
         self.audio.frozen != 0 && self.source != ClipSource::Audio { channel: self.audio.frozen }
     }
+
+    /// A clip its track's lane does not show: a frozen track's original, or a take kept aside.
+    pub fn hidden(&self) -> bool {
+        self.audio.take || self.frozen_original()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -877,6 +887,10 @@ pub struct Track {
     /// The mixer track audio placed on it plays into; `None`, where its channel would by itself.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub insert: Option<usize>,
+    /// What it records; `None`, whatever input the preferences pick. The mixer track it is linked
+    /// to has the same input.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input: Option<TrackInput>,
     /// The id of the [`TrackGroup`] it is in; 0 for none. A group's tracks follow one another
     /// ([`settle_groups`]).
     #[serde(skip_serializing_if = "is_zero")]
@@ -890,8 +904,56 @@ pub struct Track {
 
 impl Default for Track {
     fn default() -> Self {
-        Track { name: String::new(), color: [86, 98, 108], muted: false, locked: false, height: TRACK_H, insert: None, group: 0, soloed: false }
+        Track { name: String::new(), color: [86, 98, 108], muted: false, locked: false, height: TRACK_H, insert: None, input: None, group: 0, soloed: false }
     }
+}
+
+/// The input of the sound card a playlist track records. Which card that is, the preferences say.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TrackInput {
+    /// Its first channel, counted from 0.
+    pub channel: u32,
+    /// It and the next one, as a stereo pair.
+    pub stereo: bool,
+}
+
+/// When a mixer track's live input is heard through it, as FL Studio's "Monitor external input".
+/// The track's own sound, its plugins' too, is heard whatever this says.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum InputMonitor {
+    Off,
+    /// While the playlist track linked to it is armed for recording.
+    #[default]
+    Armed,
+    On,
+}
+
+impl InputMonitor {
+    fn is_default(&self) -> bool {
+        *self == InputMonitor::default()
+    }
+}
+
+/// Where on its way through a mixer track what the armed track records is taken from, as FL Studio's
+/// "Record". Every point but the first is inside the mixer: there the track's own sound is recorded
+/// too, and its live input passes through the track whatever [`InputMonitor`] says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RecordPoint {
+    /// The input as the sound card hands it over.
+    External,
+    /// The input with all else that plays into the track, ahead of its effects.
+    Mixer,
+    /// After the track's last effect.
+    Effects,
+    /// After its equalizer.
+    Eq,
+    /// After its level and pan, muted or not.
+    Level,
+    /// What leaves the track: silent while it is muted.
+    Track,
 }
 
 /// Playlist tracks that go together, one after another: the playlist draws a header row above
@@ -995,9 +1057,13 @@ fn next_instance() -> u64 {
 
 impl EffectSlot {
     /// Makes this another effect for the renderer ([`EffectSlot::instance`]): for a copy that is
-    /// put in beside, or in place of, the effect it is a copy of.
+    /// put in beside, or in place of, the effect it is a copy of. An installed plugin is given a
+    /// loaded copy of its own ([`Hosted::uid`]).
     pub fn renew(&mut self) {
         self.instance = next_instance();
+        if let Some(hosted) = self.plugin.hosted.as_deref_mut() {
+            hosted.uid = 0;
+        }
     }
 }
 
@@ -1063,8 +1129,17 @@ pub struct Insert {
     pub eq: [f32; 3],
     /// How late the track is played, in milliseconds, to line it up with the others by ear.
     pub delay_ms: f32,
+    /// Passes the sound by all of the track's effects at once, each keeping its own switch.
+    #[serde(skip_serializing_if = "is_false")]
+    pub bypass: bool,
     pub muted: bool,
     pub solo: bool,
+    #[serde(skip_serializing_if = "InputMonitor::is_default")]
+    pub monitor: InputMonitor,
+    /// Where what is recorded through the track is taken from. Not said, it is the external input,
+    /// and after the equalizer for a track that has none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub record: Option<RecordPoint>,
     pub effects: Vec<EffectSlot>,
     /// Whether the insert feeds the master (ignored on the master itself).
     pub to_master: bool,
@@ -1073,7 +1148,7 @@ pub struct Insert {
 
 impl PartialEq for Insert {
     fn eq(&self, other: &Self) -> bool {
-        let Insert { instance: _, name, color, volume, pan, invert, swap, width, eq, delay_ms, muted, solo, effects, to_master, sends } = self;
+        let Insert { instance: _, name, color, volume, pan, invert, swap, width, eq, delay_ms, bypass, muted, solo, monitor, record, effects, to_master, sends } = self;
         (name, color, volume, pan, invert, swap, width, muted, solo, effects, to_master, sends)
             .eq(&(
                 &other.name,
@@ -1091,6 +1166,9 @@ impl PartialEq for Insert {
             ))
             && *eq == other.eq
             && *delay_ms == other.delay_ms
+            && *bypass == other.bypass
+            && *monitor == other.monitor
+            && *record == other.record
     }
 }
 
@@ -1107,8 +1185,11 @@ impl Default for Insert {
             width: 1.0,
             eq: [0.0; 3],
             delay_ms: 0.0,
+            bypass: false,
             muted: false,
             solo: false,
+            monitor: InputMonitor::default(),
+            record: None,
             effects: Vec::new(),
             to_master: true,
             sends: Vec::new(),
@@ -1193,6 +1274,10 @@ pub struct Project {
     /// off, only the notes that start inside the clip sound. Left out of the file when off.
     #[serde(skip_serializing_if = "is_false")]
     pub play_cut_notes: bool,
+    /// The playlist track that was armed for recording when the file was written. Only the file holds
+    /// it: an open project's is the session's, so that arming is no change to the project.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub armed: Option<usize>,
 }
 
 /// The note values a beat can be: whole, half, quarter, eighth, sixteenth, thirty-second.
@@ -1228,6 +1313,7 @@ impl Default for Project {
             arrangement: 0,
             jumps: perform::Quantize::None,
             play_cut_notes: false,
+            armed: None,
         };
         for (i, (name, kind)) in [("Kick", 0.0), ("Clap", 2.0), ("Hat", 3.0), ("Snare", 1.0)].into_iter().enumerate() {
             let mut plugin = Plugin::new(PluginKind::DrumSynth);

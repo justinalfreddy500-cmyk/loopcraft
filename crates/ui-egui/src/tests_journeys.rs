@@ -607,6 +607,7 @@ fn journey_4_audio_from_the_browser_to_an_exported_file() {
     // the clip plays the new file.
     let before = rig.app().session.project.clips.len();
     rig.click("playlist.clip.1.menu");
+    rig.click("playlist.menu.more");
     rig.click("playlist.menu.consolidate");
     rig.click("piano.dialog.go");
     finish_jobs(&mut rig);

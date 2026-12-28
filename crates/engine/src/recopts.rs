@@ -743,11 +743,12 @@ fn cancel(s: &mut Session, _: &Value) -> Result<Value> {
     s.with_renderer(Renderer::stop);
     s.live.cancelled = true;
     // Only a take whose step is still in the history can be undone.
-    let before = s.live.pass.take().and_then(|pass| pass.before).filter(|before| s.undo.iter().any(|(old, ..)| Arc::ptr_eq(old, before)));
-    if let Some(before) = &before {
-        while !Arc::ptr_eq(&s.project, before) && s.step_history(true) {}
+    let before = s.live.pass.take().and_then(|pass| pass.before);
+    let at = before.and_then(|before| s.undo.iter().rposition(|(old, ..)| Arc::ptr_eq(old, &before)));
+    if let Some(at) = at {
+        while s.undo.len() > at && s.step_history(true) {}
     }
-    Ok(json!({"notes": before.is_some()}))
+    Ok(json!({"notes": at.is_some()}))
 }
 
 /// Arms the audio input and Record and plays, in song mode: audio is recorded into the playlist.
@@ -817,6 +818,7 @@ impl Session {
             "options.playOnRecord" => o.play_on_record,
             "options.disarmOnStop" => o.disarm_on_stop,
             "options.monitorInput" => self.monitor_input,
+
             "options.metronome" => self.metronome,
             "transport.halfSpeed" => self.half_speed,
             "options.typingKeyboard" => self.typing_keyboard,

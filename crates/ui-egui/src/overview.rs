@@ -30,7 +30,7 @@ pub(crate) fn sequence_end(project: &Project) -> Tick {
 fn rows(project: &Project) -> Vec<Vec<OverviewClip>> {
     let count = project.tracks.len().max(1);
     let mut rows: Vec<Vec<OverviewClip>> = vec![Vec::new(); count];
-    let mut clips: Vec<_> = project.clips.iter().filter(|clip| !clip.frozen_original()).collect();
+    let mut clips: Vec<_> = project.clips.iter().filter(|clip| !clip.hidden()).collect();
     clips.sort_by_key(|clip| clip.start);
     for clip in clips {
         let [r, g, b] = playlist::clip_name(project, &clip.source).1;

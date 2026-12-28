@@ -32,6 +32,12 @@
 //! where it was played; and where the song played before the input was back, silence stands for what
 //! is missing. Kept for want of disk, the unfinished file is as it was captured.
 //!
+//! Record points. A take may come from inside the mixer instead of the input ([`RecordPoint`],
+//! [`crate::capture`]): the track's sound at that point, live input and all. It begins at the playhead
+//! to the sample. Played to the song through an input, it is late as any take is, and by the way
+//! through the mixer; the song's own sound is late by that way alone. What passed through the track
+//! already does not again: its clip plays into the master ([`Take::inside`]), as in FL Studio.
+//!
 //! Disk. A take is written to a file in the recordings folder as it is captured ([`TakeFile`],
 //! `Unfinished take <n>.wav`, 32-bit float, every channel of the device), so a long one costs no
 //! memory while it runs; it is read back once when it is kept, cut and corrected as above, written
@@ -45,7 +51,7 @@ use std::path::{Path, PathBuf};
 use loopcraft_audio::song_secs;
 use loopcraft_audiofile::{WavFormat, encode_wav, mark_wav, try_encode_wav};
 use loopcraft_dsp::AudioBuffer;
-use loopcraft_project::{ClipSource, Project, Tick, sampler};
+use loopcraft_project::{ClipSource, InputMonitor, Project, RecordPoint, Tick, TrackInput, sampler};
 use serde_json::{Value, json};
 
 use crate::commands::{CORE, Command, cmd, flag, free_track, index, missing, no_history, num, path_of, tick};
@@ -68,6 +74,7 @@ pub const COMMANDS: &[Command] = &[
         s.monitor_input = flag(p, "on")?.unwrap_or(!s.monitor_input);
         Ok(json!({"on": s.monitor_input}))
     })),
+
     no_history(cmd(
         "playlist.armTrack",
         "Arm track for recording",
@@ -83,6 +90,30 @@ pub const COMMANDS: &[Command] = &[
         "",
         "insert, on? (toggles when omitted): arms the playlist track linked to the mixer track, linking a free one when none is",
         arm_insert,
+    ),
+    cmd(
+        "mixer.monitor",
+        "Monitor external input",
+        "",
+        "",
+        "insert, mode: when the live input is heard through the mixer track (off; armed: while its playlist track is armed for recording; on: always, giving it an input when it has none)",
+        monitor_insert,
+    ),
+    cmd(
+        "mixer.record",
+        "Record point",
+        "",
+        "",
+        "insert, point: where what the armed mixer track records is taken from (external: the input alone; mixer: with what plays into the track, before its effects; effects: after them; eq: after its equalizer; level: after its level and pan; track: what leaves it, silent when muted; null: external, or eq with no input)",
+        record_insert,
+    ),
+    cmd(
+        "playlist.trackInput",
+        "Audio input of a track",
+        "",
+        "",
+        "track, or insert (the playlist track linked to that mixer track); channel (the sound card's input it records, counted from 0; null: the one in the preferences), stereo? (it and the next one, as a pair), none? (true, in place of channel: no input at all, the track records its own sound)",
+        track_input,
     ),
     cmd(
         "playlist.prepareVoiceTrack",
@@ -116,6 +147,15 @@ pub const COMMANDS: &[Command] = &[
         "clip (it plays; the other takes of its group are muted), step? (1: the take after the one that plays instead, -1: the one before)",
         |s, p| pick_take(s, p, false),
     ),
+    cmd(
+        "playlist.compTake",
+        "Use this part of the take",
+        "",
+        "",
+        "clip (one of several takes, or a piece of one), start, end (ticks: what plays there from now on is this take) or tick (the part between the joins around it); the takes stay whole, and any part can be chosen again",
+        crate::takes::comp,
+    ),
+    no_history(cmd("playlist.showTakes", "Show takes", "", "", "track, on? (toggles when omitted; one track at a time)", crate::takes::show)),
     cmd("playlist.deleteOtherTakes", "Delete other takes", "", "", "clip (it stays, alone and playing; the other takes of its group go)", |s, p| {
         pick_take(s, p, true)
     }),
@@ -146,6 +186,8 @@ pub struct Take {
     pub stack: bool,
     /// The rate the take is kept at (the output's); 0 keeps its own.
     pub rate: u32,
+    /// It was captured inside the mixer: its clip plays into the master, not through the track again.
+    pub inside: bool,
 }
 
 /// The longest take, in seconds, at the output's `rate`: as long as a file LoopCraft reads back
@@ -424,6 +466,7 @@ fn arm_track(s: &mut Session, p: &Value) -> Result<Value> {
     if on || s.view.arrange.armed == Some(track) {
         s.view.arrange.armed = on.then_some(track);
     }
+    s.record_audio |= on;
     Ok(json!({"armed": s.view.arrange.armed}))
 }
 
@@ -442,6 +485,15 @@ fn arm_insert(s: &mut Session, p: &Value) -> Result<Value> {
         }
         return Ok(json!({"armed": s.view.arrange.armed}));
     }
+    let track = link_insert(s, insert)?;
+    // (An armed track records its input: with that switched off it would neither record nor be heard.)
+    (s.view.arrange.armed, s.record_audio) = (Some(track), true);
+    Ok(json!({"armed": track}))
+}
+
+/// The unlocked playlist track linked to mixer track `insert`, an empty one linked to it when none is.
+fn link_insert(s: &mut Session, insert: usize) -> Result<usize> {
+    let linked = |t: usize| s.project.tracks.get(t).is_some_and(|track| track.insert == Some(insert));
     let unlocked = |t: &usize| s.project.tracks.get(*t).is_some_and(|track| !track.locked);
     let track = (0..s.project.tracks.len()).find(|t| linked(*t) && unlocked(t)).or_else(|| {
         (0..s.project.tracks.len())
@@ -451,11 +503,141 @@ fn arm_insert(s: &mut Session, p: &Value) -> Result<Value> {
     if s.project.tracks[track].insert != Some(insert) {
         let project = s.edit();
         project.tracks[track].insert = Some(insert);
+        share_input(project, track);
         let own = project.tracks[track].color;
         crate::colorlink::join(project, insert, own);
     }
-    s.view.arrange.armed = Some(track);
-    Ok(json!({"armed": track}))
+    Ok(track)
+}
+
+/// FL Studio's "Monitor external input" of one mixer track. A track with no input picked has none to
+/// hear, and one heard when armed is not until it is: the answer's `warning` says so.
+fn monitor_insert(s: &mut Session, p: &Value) -> Result<Value> {
+    let insert = index(p, "insert", s.insert)?;
+    if insert == 0 || insert >= s.project.mixer.len() {
+        return Err(Error::BadParam(format!("mixer track {insert} has no input of its own")));
+    }
+    let mode = p.get("mode").and_then(|mode| serde_json::from_value::<InputMonitor>(mode.clone()).ok());
+    let mode = mode.ok_or_else(|| Error::BadParam("'mode' must be off, armed or on".into()))?;
+    s.edit().mixer[insert].monitor = mode;
+    let mut out = json!({"insert": insert, "mode": mode});
+    let track = input_track(&s.project, s.view.arrange.armed, insert);
+    if mode != InputMonitor::Off && track.and_then(|t| s.project.tracks.get(t)?.input).is_none() {
+        out["warning"] = json!("This track has no input picked: choose one to hear it");
+    } else if mode == InputMonitor::Armed && !(s.record_audio && track.is_some() && track == s.view.arrange.armed) {
+        out["warning"] = json!("This track is not armed: its input is heard once it is (its record light)");
+    }
+    Ok(out)
+}
+
+/// FL Studio's "Record" of one mixer track: where on its way through it a take is captured.
+fn record_insert(s: &mut Session, p: &Value) -> Result<Value> {
+    let insert = index(p, "insert", s.insert)?;
+    if insert == 0 || insert >= s.project.mixer.len() {
+        return Err(Error::BadParam(format!("mixer track {insert} is not one that records")));
+    }
+    let point = p.get("point").and_then(|point| serde_json::from_value::<Option<RecordPoint>>(point.clone()).ok());
+    let point = point.ok_or_else(|| Error::BadParam("'point' must be external, mixer, effects, eq, level, track or null".into()))?;
+    s.edit().mixer[insert].record = point;
+    Ok(json!({"insert": insert, "point": point}))
+}
+
+/// Where a strip is recorded from: as it says, else its input. With no input there is none to record:
+/// it records its own sound, after its equalizer unless it says where, as in FL Studio.
+fn point_of(said: Option<RecordPoint>, input: Option<TrackInput>) -> RecordPoint {
+    match said {
+        Some(RecordPoint::External) | None if input.is_none() => RecordPoint::Eq,
+        said => said.unwrap_or(RecordPoint::External),
+    }
+}
+
+/// Where mixer track `insert` is recorded from ([`point_of`]).
+pub fn record_point(project: &Project, armed: Option<usize>, insert: usize) -> RecordPoint {
+    let input = input_track(project, armed, insert).and_then(|track| project.tracks.get(track)?.input);
+    point_of(project.mixer.get(insert).and_then(|strip| strip.record), input)
+}
+
+/// Playlist track `track` recorded from inside the mixer: through which mixer track, and where.
+/// `None` while it records its input alone.
+pub fn recorded_inside(project: &Project, track: usize) -> Option<(usize, RecordPoint)> {
+    let row = project.tracks.get(track)?;
+    let insert = row.insert.filter(|at| *at != 0)?;
+    let point = point_of(project.mixer.get(insert)?.record, row.input);
+    (point != RecordPoint::External).then_some((insert, point))
+}
+
+/// The playlist track whose input the mixer track `insert` has: of those linked to it the armed
+/// one, else the first with an input of its own, else the first.
+pub fn input_track(project: &Project, armed: Option<usize>, insert: usize) -> Option<usize> {
+    let linked = |t: &usize| insert != 0 && project.tracks.get(*t).is_some_and(|track| track.insert == Some(insert));
+    let mut all = (0..project.tracks.len()).filter(linked);
+    let first = all.clone().next();
+    armed.filter(linked).or_else(|| all.find(|t| project.tracks[*t].input.is_some())).or(first)
+}
+
+/// Gives every playlist track linked to mixer track `insert` the input `input`.
+fn give_input(project: &mut Project, insert: usize, input: Option<TrackInput>) {
+    for track in project.tracks.iter_mut().filter(|track| track.insert == Some(insert)) {
+        track.input = input;
+    }
+}
+
+/// Playlist track `track` was just linked to its mixer track. The two have one input, as in FL
+/// Studio: the playlist track's when it has one, whatever the mixer track had, else the mixer track's.
+pub(crate) fn share_input(project: &mut Project, track: usize) {
+    let Some((insert, own)) = project.tracks.get(track).and_then(|row| Some((row.insert.filter(|at| *at != 0)?, row.input))) else { return };
+    let had = project.tracks.iter().enumerate().filter(|(i, row)| *i != track && row.insert == Some(insert)).find_map(|(_, row)| row.input);
+    give_input(project, insert, own.or(had));
+    // Given an input where it had none, it records that, whatever it was set to.
+    if let (Some(_), None, Some(strip)) = (own, had, project.mixer.get_mut(insert)) {
+        strip.record = None;
+    }
+}
+
+/// A project whose linked tracks were saved with inputs that differ: the first one's is all of theirs.
+pub(crate) fn settle_inputs(project: &mut Project) {
+    for insert in 1..project.mixer.len() {
+        let mut linked = project.tracks.iter().filter(|track| track.insert == Some(insert));
+        if let Some(input) = linked.find_map(|track| track.input) {
+            give_input(project, insert, Some(input));
+        }
+    }
+}
+
+fn track_input(s: &mut Session, p: &Value) -> Result<Value> {
+    let track = if p.get("track").is_some() {
+        crate::arrange::track_at(s, p)?
+    } else {
+        let insert = index(p, "insert", s.insert)?;
+        input_track(&s.project, s.view.arrange.armed, insert).ok_or_else(|| Error::BadParam(format!("no playlist track is linked to mixer track {insert}")))?
+    };
+    let none = flag(p, "none")?.unwrap_or(false);
+    let input = match p.get("channel") {
+        _ if none => None,
+        Some(Value::Null) => None,
+        Some(_) => {
+            let channel = index(p, "channel", 0)? as u32;
+            if channel > crate::prefs::MAX_INPUT_CHANNEL {
+                return Err(Error::BadParam(format!("there is no input channel {channel}")));
+            }
+            Some(TrackInput { channel, stereo: flag(p, "stereo")?.unwrap_or(false) })
+        }
+        None => return Err(Error::BadParam("'channel' is required".into())),
+    };
+    let was = std::mem::replace(&mut s.edit().tracks[track].input, input);
+    if let Some(insert) = s.project.tracks[track].insert.filter(|at| *at != 0) {
+        give_input(s.edit(), insert, input);
+    }
+    // With no input a track records its own sound, after its equalizer; given one where it had none,
+    // it records that, whatever it was set to (as FL Studio does); another one changes nothing.
+    if let Some(insert) = s.project.tracks[track].insert.filter(|at| *at != 0 && *at < s.project.mixer.len()) {
+        match s.project.mixer[insert].record {
+            None | Some(RecordPoint::External) if none => s.edit().mixer[insert].record = Some(RecordPoint::Eq),
+            Some(_) if was.is_none() && input.is_some() => s.edit().mixer[insert].record = None,
+            _ => {}
+        }
+    }
+    Ok(json!({"track": track, "insert": s.project.tracks[track].insert, "input": input}))
 }
 
 fn prepare_voice_track(s: &mut Session, p: &Value) -> Result<Value> {
@@ -474,8 +656,12 @@ fn prepare_voice_track(s: &mut Session, p: &Value) -> Result<Value> {
         insert
     };
     crate::bounce::sub(s, "playlist.track", &json!({"track": track, "insert": insert, "name": name}))?;
+    // A voice comes from an input: the preferences', until another is picked.
+    if s.project.tracks[track].input.is_none() {
+        let input = crate::prefs::with(|p| TrackInput { channel: p.input_channel, stereo: p.input_stereo });
+        track_input(s, &json!({"track": track, "channel": input.channel, "stereo": input.stereo}))?;
+    }
     arm_track(s, &json!({"track": track, "on": true}))?;
-    s.record_audio = true;
     Ok(json!({"track": track, "insert": insert, "recordAudio": true}))
 }
 
@@ -539,6 +725,9 @@ fn pick_take(s: &mut Session, p: &Value, alone: bool) -> Result<Value> {
     let group = s.project.clips.get(chosen).ok_or_else(|| missing("clip", chosen))?.group;
     if group == 0 {
         return Err(Error::BadParam(format!("clip {chosen} is not one of several takes")));
+    }
+    if let Some(done) = crate::takes::pick(s, chosen, num(p, "step"), alone) {
+        return done;
     }
     let places: Vec<usize> = s.project.clips.iter().enumerate().filter(|(_, clip)| clip.group == group).map(|(i, _)| i).collect();
     let mut takes: Vec<_> = places.iter().filter_map(|i| s.project.clips.get(*i).cloned()).collect();
@@ -657,6 +846,7 @@ impl Session {
         let track = armed.unwrap_or_else(|| free_track(&self.project));
         let insert = self.project.tracks.get(track).and_then(|target| target.insert)
             .or_else(|| armed.and_then(|track| lone_insert(&self.project, track)));
+        let plays = if take.inside { Some(0) } else { insert };
         // A take that starts inside an earlier clip does not land on top of it: it goes to the next
         // track that is free there, through the same mixer track, as in FL Studio.
         let tick_secs = loopcraft_audio::ticks_to_secs(&self.project, 1);
@@ -689,7 +879,7 @@ impl Session {
                 step.clone_from(&path);
             }
             // The passes of one take share its undo step.
-            let placed = json!({"path": path, "tick": pass.start, "track": track, "muted": n != last, "group": group, "insert": insert, "drag": step});
+            let placed = json!({"path": path, "tick": pass.start, "track": track, "muted": n != last, "group": group, "insert": plays, "drag": step});
             out = self.execute("record.import", &placed)?;
             clips.push(out["clip"].clone());
         }
@@ -742,6 +932,8 @@ impl Session {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use loopcraft_project::{ClipSource, PluginKind};
 
     use super::*;
@@ -1156,6 +1348,158 @@ mod tests {
         s.commit_take(counted(48000 * 60), 0, &Take { lap: Some((0, 1)), ..lap }).unwrap();
         assert_eq!(s.project.clips.len(), 10 + MAX_PASSES);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_mixer_track_has_the_input_of_the_playlist_track_linked_to_it() {
+        let mut s = Session::default();
+        let run = |s: &mut Session, id: &str, p: Value| s.execute(id, &p).unwrap();
+        let of = |s: &Session, insert: usize| input_track(&s.project, s.view.arrange.armed, insert).and_then(|t| s.project.tracks[t].input).map(|i| (i.channel, i.stereo));
+        // Chosen on the playlist track first, then the track is sent to a mixer track, and on to another.
+        run(&mut s, "playlist.trackInput", json!({"track": 0, "channel": 1}));
+        run(&mut s, "playlist.track", json!({"track": 0, "insert": 1}));
+        assert_eq!((of(&s, 1), of(&s, 2)), (Some((1, false)), None));
+        run(&mut s, "playlist.track", json!({"track": 0, "insert": 2}));
+        assert_eq!((of(&s, 1), of(&s, 2)), (None, Some((1, false))));
+        // Chosen on the mixer track, it is the playlist track's; another track keeps its own.
+        run(&mut s, "playlist.track", json!({"track": 1, "insert": 1}));
+        run(&mut s, "playlist.trackInput", json!({"insert": 1, "channel": 0, "stereo": true}));
+        assert_eq!((of(&s, 1), of(&s, 2)), (Some((0, true)), Some((1, false))));
+        // It is saved with the project, undone like any change, and let go of with null.
+        let kept: Project = serde_json::from_str(&serde_json::to_string(&*s.project).unwrap()).unwrap();
+        assert_eq!(kept.tracks[1].input, s.project.tracks[1].input);
+        run(&mut s, "playlist.trackInput", json!({"insert": 1, "channel": null}));
+        assert_eq!(of(&s, 1), None);
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(of(&s, 1), Some((0, true)));
+        assert!(s.execute("playlist.trackInput", &json!({"insert": 9, "channel": 0})).is_err() && s.execute("playlist.trackInput", &json!({"track": 0, "channel": 64})).is_err());
+    }
+
+    #[test]
+    fn a_playlist_track_and_its_mixer_track_always_have_one_input() {
+        let mut s = Session::default();
+        let run = |s: &mut Session, id: &str, p: Value| s.execute(id, &p).unwrap();
+        let of = |s: &Session| -> Vec<Option<u32>> { s.project.tracks[..3].iter().map(|t| t.input.map(|i| i.channel)).collect() };
+        // Linked to a mixer track with another input, the playlist track's is what both have.
+        run(&mut s, "playlist.track", json!({"track": 0, "insert": 1}));
+        run(&mut s, "playlist.trackInput", json!({"insert": 1, "channel": 1}));
+        run(&mut s, "playlist.trackInput", json!({"track": 1, "channel": 0}));
+        run(&mut s, "playlist.track", json!({"track": 1, "insert": 1}));
+        assert_eq!(of(&s), [Some(0), Some(0), None]);
+        // One with none takes the mixer track's.
+        run(&mut s, "playlist.track", json!({"track": 2, "insert": 1}));
+        assert_eq!(of(&s), [Some(0); 3]);
+        // Picked on either side, it changes on both; and so does picking none.
+        run(&mut s, "playlist.trackInput", json!({"track": 2, "channel": 1}));
+        assert_eq!(of(&s), [Some(1); 3]);
+        run(&mut s, "playlist.trackInput", json!({"insert": 1, "channel": 0}));
+        assert_eq!(of(&s), [Some(0); 3]);
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(of(&s), [Some(1); 3], "one step of undo");
+        run(&mut s, "playlist.trackInput", json!({"insert": 1, "none": true}));
+        assert_eq!(of(&s), [None; 3]);
+        // Sent to a mixer track that recorded its own sound, for want of an input, it records the input.
+        run(&mut s, "mixer.record", json!({"insert": 4, "point": "eq"}));
+        run(&mut s, "playlist.trackInput", json!({"track": 5, "channel": 1}));
+        run(&mut s, "playlist.track", json!({"track": 5, "insert": 4}));
+        assert_eq!(s.project.mixer[4].record, None);
+        // A file from before they were kept the same is put right.
+        let mut old = (*s.project).clone();
+        (old.tracks[0].input, old.tracks[2].input) = (Some(TrackInput { channel: 1, stereo: false }), Some(TrackInput::default()));
+        settle_inputs(&mut old);
+        assert_eq!(old.tracks[..3].iter().map(|t| t.input.map(|i| i.channel)).collect::<Vec<_>>(), [Some(1); 3]);
+    }
+
+    #[test]
+    fn an_armed_tracks_input_is_heard_through_its_mixer_track_unless_that_is_off() {
+        let mut s = Session::default();
+        let run = |s: &mut Session, id: &str, p: Value| s.execute(id, &p).unwrap();
+        s.record_audio = true;
+        assert_eq!(s.live_inputs(), []);
+        run(&mut s, "playlist.track", json!({"track": 0, "insert": 2}));
+        run(&mut s, "playlist.trackInput", json!({"track": 0, "channel": 1}));
+        assert_eq!(s.live_inputs(), [], "an input alone is not heard: its track is not armed");
+        run(&mut s, "playlist.armTrack", json!({"track": 0, "on": true}));
+        let guitar = TrackInput { channel: 1, stereo: false };
+        assert_eq!(s.live_inputs(), [(2, guitar)]);
+        run(&mut s, "mixer.monitor", json!({"insert": 2, "mode": "off"}));
+        assert_eq!(s.live_inputs(), [], "off, it stays out of the track, whose own sound goes on");
+        run(&mut s, "mixer.monitor", json!({"insert": 2, "mode": "armed"}));
+        run(&mut s, "playlist.armTrack", json!({"track": 0, "on": false}));
+        assert_eq!(s.live_inputs(), []);
+    }
+
+    #[test]
+    fn a_song_opens_ready_to_play_its_takes_with_the_track_that_was_armed_live_again() {
+        let (mut s, dir) = timed("opened");
+        let run = |s: &mut Session, id: &str, p: Value| s.execute(id, &p).unwrap();
+        s.record_audio = false;
+        run(&mut s, "mixer.arm", json!({"insert": 1, "on": true}));
+        assert!(s.record_audio, "an armed track records its input");
+        run(&mut s, "playlist.trackInput", json!({"insert": 1, "channel": 0}));
+        let voice = [(1, TrackInput { channel: 0, stereo: false })];
+        assert_eq!(s.live_inputs(), voice);
+        s.commit_take(sine(4800), 0, &Take::default()).unwrap();
+        let saved = dir.join("song.loopproj").to_string_lossy().into_owned();
+        run(&mut s, "file.save", json!({"path": saved}));
+        let armed = s.view.arrange.armed;
+        assert!(armed.is_some() && s.project.armed.is_none(), "the open project does not hold it");
+
+        run(&mut s, "file.new", json!({}));
+        assert!(!s.song_mode && s.live_inputs().is_empty(), "a new project has nothing in its playlist, and nothing armed");
+        run(&mut s, "file.open", json!({"path": saved}));
+        assert!(s.song_mode && !s.dirty && s.project.armed.is_none());
+        assert_eq!((s.view.arrange.armed, s.live_inputs()), (armed, voice.to_vec()));
+        // Let go of, it is not armed the next time either.
+        run(&mut s, "mixer.arm", json!({"insert": 1, "on": false}));
+        run(&mut s, "file.save", json!({}));
+        run(&mut s, "file.open", json!({"path": saved}));
+        assert_eq!((s.view.arrange.armed, s.live_inputs()), (None, Vec::new()));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn each_mixer_track_says_for_itself_when_its_input_is_heard() {
+        let mut s = Session::default();
+        let run = |s: &mut Session, id: &str, p: Value| s.execute(id, &p).unwrap();
+        let (voice, guitar) = (TrackInput { channel: 0, stereo: false }, TrackInput { channel: 1, stereo: false });
+        for (track, insert, channel) in [(0, 1, 0), (1, 2, 1), (2, 3, 0)] {
+            run(&mut s, "playlist.track", json!({"track": track, "insert": insert}));
+            run(&mut s, "playlist.trackInput", json!({"track": track, "channel": channel}));
+        }
+        // Two tracks at once, each with its own input, and nothing armed.
+        run(&mut s, "mixer.monitor", json!({"insert": 1, "mode": "on"}));
+        run(&mut s, "mixer.monitor", json!({"insert": 2, "mode": "on"}));
+        assert_eq!(s.live_inputs(), [(1, voice), (2, guitar)]);
+        // A third shares the first one's input: the renderer takes that one once, for both.
+        run(&mut s, "mixer.monitor", json!({"insert": 3, "mode": "on"}));
+        let tracks: Vec<Vec<usize>> = s.live_sources().into_iter().map(|input| input.tracks).collect();
+        assert_eq!(tracks, [vec![1, 3], vec![2]]);
+        assert!(!Arc::ptr_eq(&s.monitor_ring(voice), &s.monitor_ring(guitar)));
+        // The master hears both, once the inputs hand something over.
+        let rings = [(s.monitor_ring(voice), 0.25), (s.monitor_ring(guitar), 0.125)];
+        for (ring, level) in &rings {
+            (0..4096).for_each(|_| ring.push(*level, *level));
+        }
+        let mut out = [0.0f32; 1024];
+        s.with_renderer(|r| r.render(&mut out));
+        assert!(out.iter().all(|sample| (sample - 0.625).abs() < 1e-6), "{}", out[0]);
+        // Without an input there is nothing to hear; it is saved with the project, and undone.
+        run(&mut s, "playlist.trackInput", json!({"insert": 2, "channel": null}));
+        assert_eq!(s.live_inputs(), [(1, voice), (3, voice)]);
+        let kept: Project = serde_json::from_str(&serde_json::to_string(&*s.project).unwrap()).unwrap();
+        assert_eq!(kept.mixer[1].monitor, InputMonitor::On);
+        run(&mut s, "mixer.monitor", json!({"insert": 1, "mode": "off"}));
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.project.mixer[1].monitor, InputMonitor::On);
+        // Switched on where no input is picked, there is still none, and the answer says so.
+        assert!(run(&mut s, "mixer.monitor", json!({"insert": 4, "mode": "on"}))["warning"].is_string());
+        assert!(!s.live_inputs().iter().any(|(insert, _)| *insert == 4));
+        assert!(run(&mut s, "mixer.monitor", json!({"insert": 1, "mode": "on"}))["warning"].is_null());
+        assert!(run(&mut s, "mixer.monitor", json!({"insert": 1, "mode": "armed"}))["warning"].is_string(), "not armed yet");
+        for wrong in [json!({"insert": 0, "mode": "on"}), json!({"insert": 1, "mode": "loud"}), json!({"insert": 1}), json!({"insert": 9999, "mode": "on"})] {
+            assert!(s.execute("mixer.monitor", &wrong).is_err());
+        }
     }
 
     #[test]

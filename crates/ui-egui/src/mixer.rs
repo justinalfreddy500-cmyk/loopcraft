@@ -19,7 +19,7 @@ use craft::ui::contract::{
     SelectMode, Show as _, ShowCollection as _, ShowContainer as _, Sizing, ToggleColumn,
 };
 use craft::ui::display::{Badge, BadgeShape, Divider, Elide, Text};
-use craft::ui::layout_components::{Row, Stack};
+use craft::ui::layout_components::{Grid, Row, Stack};
 use craft::ui::list::{List, ListRow, RowInk, ToggleCell, ToggleFace, ToggleState};
 use craft::ui::menu::{Menu, MenuItem};
 use craft::ui::primitives::IconSpec;
@@ -38,6 +38,8 @@ use serde_json::{Value, json};
 
 use crate::dialogs::Then;
 use crate::{DragPayload, FileDialog, LoopcraftApp, PluginTarget, gesture, widgets};
+
+mod minis;
 
 const SLOTS: usize = 10;
 /// The fader's floor: below it the readout says "-∞" and the command sets silence.
@@ -214,6 +216,8 @@ enum Act {
     Plugins(usize),
     /// The slot menu's "Save preset…".
     SavePreset(Value),
+    /// A dialog of [crate::pianotools], with what it starts from.
+    Tool(&'static str, Value),
 }
 
 /// Shared by all strips. Project edits include routing, solo and mute changes that
@@ -243,6 +247,8 @@ struct Desk<'a> {
     inputs: crate::settings::InputChoices,
     /// The mixer track takes are recorded through, when a track linked to one is armed.
     armed: Option<usize>,
+    /// The rate the song plays at: how long a sample is.
+    rate: f32,
 }
 
 impl Desk<'_> {
@@ -344,6 +350,7 @@ pub(super) fn show(app: &mut LoopcraftApp, ui: &mut Ui, model: StripModel) {
     let desk = Desk {
         inputs,
         armed,
+        rate: app.session.with_renderer(|r| r.sample_rate()),
         model,
         project: &project,
         selected,
@@ -393,6 +400,7 @@ fn apply(app: &mut LoopcraftApp, acts: Vec<Act>) {
             Act::Pick(dialog, command, params) => app.pick(dialog, Then::Run(command, params, false)),
             Act::Open(insert, slot) => app.open_plugin(PluginTarget::Effect(insert, slot)),
             Act::Plugins(insert) => crate::plugin_menu::open(app, Some(insert)),
+            Act::Tool(tool, given) => crate::pianotools::open(app, tool, &given),
             Act::SavePreset(here) => app.ask("Save preset", "", "preset.save", here),
         }
     }
@@ -626,6 +634,9 @@ fn draw_strip(inputs: &mut StripInputs<'_>, ui: &mut Ui) -> [Option<egui::Id>; 3
     let StripInputs { desk, i, short, live, .. } = *inputs;
     let Some(ins) = desk.project.mixer.get(i) else { return [None; 3] };
     let mute = Cell::new(None);
+    // Where the mute light and the dials came to stand: the small buttons go beside them.
+    let (light, dials) = (Cell::new(None::<Rect>), Cell::new(None::<Rect>));
+    let stood = |rect: Rect| dials.set(Some(dials.get().map_or(rect, |so_far| so_far.union(rect))));
     let peak = Cell::new(None);
     let id = |what: &str| format!("mixer.{i}.{what}");
     let name = name_of(desk.project, i);
@@ -651,6 +662,7 @@ fn draw_strip(inputs: &mut StripInputs<'_>, ui: &mut Ui) -> [Option<egui::Id>; 3
             .automation_key(id("mute"))
             .show(ui);
         mute.set(Some(out.response.id));
+        light.set(Some(out.response.rect));
         if out.events.landed().is_some() {
             if out.activation_mods.cmd || out.activation_mods.alt {
                 if i > 0 {
@@ -691,6 +703,7 @@ fn draw_strip(inputs: &mut StripInputs<'_>, ui: &mut Ui) -> [Option<egui::Id>; 3
                     .show(ui)
             },
         );
+        dials.set(Some(out.response.rect));
         for (value, drag) in gesture::steps(&out.events, &id("pan")) {
             desk.exec("mixer.set", with_drag(json!({"insert": i, "pan": value as f32}), drag));
         }
@@ -728,6 +741,7 @@ fn draw_strip(inputs: &mut StripInputs<'_>, ui: &mut Ui) -> [Option<egui::Id>; 3
                     .show(ui)
             },
         );
+        stood(out.response.rect);
         for (value, drag) in gesture::steps(&out.events, &id("width")) {
             desk.exec("mixer.set", with_drag(json!({"insert": i, "width": (value / 50.0) as f32}), drag));
         }
@@ -872,10 +886,10 @@ fn draw_strip(inputs: &mut StripInputs<'_>, ui: &mut Ui) -> [Option<egui::Id>; 3
         let [r, g, b] = ins.color.map(|c| (u16::from(c) * 3 / 10) as u8);
         ui.painter().rect_filled(rect, 0.0, egui::Color32::from_rgb_additive(r, g, b));
     }
-    // The armed track wears a red ring at its foot.
-    if desk.armed == Some(i) {
-        let at = egui::pos2(rect.center().x, rect.bottom() - 30.0);
-        ui.painter().circle(at, 6.0, egui::Color32::from_rgb(214, 62, 62), egui::Stroke::new(2.0, egui::Color32::from_rgb(255, 190, 190)));
+    if let (Some(light), Some(dials)) = (light.get(), dials.get()) {
+        // Two dials side by side leave no room beside them.
+        let paired = dials.width() > 1.5 * dials.height();
+        minis::show(ui, desk, i, ins, out.response.rect, light, dials, paired);
     }
     let zone = DropZone::new(ui.layer_id(), rect);
     if let Some((command, params)) = drag::zone_target(ui, out.response.id.with("drop"), zone, &StripDrop { insert: i, rect }) {
@@ -1101,60 +1115,102 @@ fn send(ui: &mut Ui, desk: &Desk<'_>, i: usize) {
     });
 }
 
-/// The selected track's input, above its effects: one box that lists the devices and channels, as
-/// FL Studio's mixer. Picking one arms the track; "(none)" disarms it.
+/// The selected track's input, above its effects: a button, lit while the track is armed, that says
+/// where the track is recorded from and when the input is heard, and one box that lists the inputs, as FL Studio's mixer. It is the input
+/// of the playlist track linked to this one, whichever of the two it was picked on. Picking one arms the track; "(none)" lets go of it and disarms.
 fn input_row(ui: &mut Ui, desk: &Desk<'_>, insert: usize) {
-    let on = desk.armed == Some(insert);
-    let label = if on { crate::settings::input_label() } else { "(none)".to_owned() };
-    let button = Button::new(label)
-        .icon(IconSpec::svg(crate::glyphs::Icon::AudioInput.id()))
-        .frame(craft::ui::buttons::ButtonFrame::Dropdown)
-        .sizing(Sizing::FillWidth)
-        .automation_key("mixer.input")
-        .tooltip("Input: the microphone or line this track records. Picking one arms the track.")
-        .show(ui);
+    let armed = desk.session.view.arrange.armed;
+    let linked = loopcraft_engine::recording::input_track(desk.project, armed, insert);
+    let input = linked.and_then(|track| crate::settings::track_input(desk.project, armed, track));
+    let on = input.is_some();
+    let point = loopcraft_engine::recording::record_point(desk.project, armed, insert);
+    let (from, short) = crate::settings::record_name(point);
+    let label = input.map_or_else(|| "(none)".to_owned(), crate::settings::input_name);
+    const COLUMNS: [ColumnWidth; 2] = [ColumnWidth::Content, ColumnWidth::fill(1.0)];
+    let shown = Grid::new(&COLUMNS)
+        .fill_width()
+        .gap(Gap::Tight)
+        .show(ui, |ui, _| {
+            let when = Button::new("Record and monitor")
+                .icon(crate::glyphs::Icon::AudioInput.id())
+                .painted(short)
+                .tight()
+                .selected(desk.armed == Some(insert))
+                .automation_key("mixer.monitor")
+                .tooltip(format!("Records: {from}. Select what is included when recording audio, and when this track's input is heard through it. Lit while the track is armed."))
+                .show(ui);
+            let button = Button::new(label.clone())
+                .frame(craft::ui::buttons::ButtonFrame::Dropdown)
+                .sizing(Sizing::FillWidth)
+                .automation_key("mixer.input")
+                .tooltip("Input: the microphone or line this track records. Picking one arms the track.")
+                .show(ui);
+            (when, button)
+        })
+        .inner;
+    let Some((when, button)) = shown else { return };
+    let record = Menu::new("Record and monitor")
+        .opened_by(&when.response, craft::ui::contract::Trigger::Click)
+        .show(ui, |ui, _| crate::settings::record_menu(ui, "mixer.input", desk.project, armed, insert))
+        .inner
+        .flatten();
+    if let Some((command, params)) = record {
+        desk.exec(command, params);
+    }
     let picked = Menu::new("Input")
         .opened_by(&button.response, craft::ui::contract::Trigger::Click)
         .show(ui, |ui, _| {
             let none = MenuItem::new("(none)").radio_mark(!on).automation_key("mixer.input.none").show(ui).ran;
             Divider::horizontal().show(ui);
-            let picked = crate::settings::input_rows(ui, "mixer.input", &desk.inputs, on);
+            let picked = crate::settings::input_rows(ui, "mixer.input", &desk.inputs, input);
             picked.map(Some).or_else(|| none.then_some(None))
         })
         .inner
         .flatten();
     match picked {
-        Some(Some(params)) => {
-            desk.exec("options.set", params);
+        // Armed first: that links a playlist track when none is yet.
+        Some(Some(input)) => {
             desk.exec("mixer.arm", json!({"insert": insert, "on": true}));
+            desk.exec("playlist.trackInput", json!({"insert": insert, "channel": input.channel, "stereo": input.stereo}));
         }
-        Some(None) => desk.exec("mixer.arm", json!({"insert": insert, "on": false})),
+        Some(None) => {
+            // Armed again it records its own sound, not the input the preferences pick.
+            if linked.is_some() {
+                desk.exec("playlist.trackInput", json!({"insert": insert, "none": true}));
+            }
+            desk.exec("mixer.arm", json!({"insert": insert, "on": false}));
+        }
         None => {}
     }
 }
 
-/// The selected track's output, under its effects. Only the master reaches the sound card.
-fn output_row(ui: &mut Ui, desk: &Desk<'_>, insert: usize) {
-    let label = if insert == 0 { crate::settings::output_label() } else { "(none)".to_owned() };
-    let button = Button::new(format!("Out: {label}"))
-        .automation_key("mixer.output")
-        .tooltip("The sound card output. The other tracks are heard through the master.")
-        .show(ui);
-    let picked = Menu::new("Output")
-        .opened_by(&button.response, craft::ui::contract::Trigger::Click)
+/// The selected track's output, at the foot of the panel as its input is at the head: a name and one
+/// box, as FL Studio's mixer. Only the master reaches the sound card; which card that is, the audio
+/// settings alone pick and say.
+fn output_row(ui: &mut Ui, insert: usize) {
+    let master = insert == 0;
+    let label = if master { "Out 1 - Out 2" } else { "(none)" };
+    const COLUMNS: [ColumnWidth; 2] = [ColumnWidth::Content, ColumnWidth::fill(1.0)];
+    let shown = Grid::new(&COLUMNS)
+        .fill_width()
+        .gap(Gap::Tight)
         .show(ui, |ui, _| {
-            if insert == 0 {
-                return crate::settings::output_rows(ui, "mixer.output", &desk.inputs);
-            }
-            let _ = MenuItem::new("(none)").radio_mark(true).automation_key("mixer.output.none").show(ui);
-            let _ = MenuItem::heading("Heard through the Master").show(ui);
-            None
+            Text::new("OUT").show(ui);
+            Button::new(label)
+                .frame(craft::ui::buttons::ButtonFrame::Dropdown)
+                .sizing(Sizing::FillWidth)
+                .automation_key("mixer.output")
+                .tooltip("Output: where the track plays. The other tracks are heard through the master.")
+                .show(ui)
         })
-        .inner
-        .flatten();
-    if let Some(params) = picked {
-        desk.exec("options.set", params);
-    }
+        .inner;
+    let Some(button) = shown else { return };
+    let _ = Menu::new("Output").opened_by(&button.response, craft::ui::contract::Trigger::Click).show(ui, |ui, _| {
+        let _ = MenuItem::new(label).radio_mark(true).automation_key("mixer.output.0").show(ui);
+        if !master {
+            let _ = MenuItem::heading("Heard through the Master").show(ui);
+        }
+    });
 }
 
 /// The track's own equalizer, under its effects: the curve it makes and a fader per band.
@@ -1299,6 +1355,7 @@ fn effects(ui: &mut Ui, desk: &Desk<'_>, width: LeastWidth, search: &mut String)
         if height < room.height() && height > 0.0 { column.room_height(height) } else { column }
     })
     .show(ui, |ui, _| {
+        let top = ui.cursor().top();
         // Keep the layout key inside the header menu's edge without shortening the fader rails.
         widgets::built_apart(|| Row::new().fill_width().gap(Gap::Tight).pad(Pad::Control).pad_edges(PadEdges::Inline)).show(ui, |ui, _| {
             Text::new(format!("Mixer – {}", name_of(desk.project, insert))).elide(Elide::End).show(ui);
@@ -1323,9 +1380,14 @@ fn effects(ui: &mut Ui, desk: &Desk<'_>, width: LeastWidth, search: &mut String)
                 desk.exec("mixer.layout", json!({}));
             }
         });
+        let row = ui.cursor().top() - top;
         if insert != 0 {
             input_row(ui, desk, insert);
         }
+        // The slots, the equalizer and the delay scroll together in what is left over the output, which is
+        // always in sight at the foot of the panel, as the input is at its head.
+        let left = height - (ui.cursor().top() - top) - row;
+        let middle = if left.is_finite() { left.max(row * 2.0) } else { row * 2.0 };
         let mixes = RefCell::new(Vec::new());
         let ctx = ui.ctx().clone();
         let columns = vec![ColumnSpec::toggle(ENABLED, Label::Empty, ToggleColumn::default()), ColumnSpec::new(NAME, Label::Empty, ColumnWidth::fill(1.0))];
@@ -1336,68 +1398,77 @@ fn effects(ui: &mut Ui, desk: &Desk<'_>, width: LeastWidth, search: &mut String)
                 overrides.values.set(DialSize::Icon);
             },
             |ui| {
-                let list = widgets::built_apart(|| {
-                    List::<usize>::new("Effects")
-                        .select(SelectMode::None)
-                        // A rack selects nothing, so the keyboard arrives on its first slot.
-                        .lead_on_open(LeadOnOpen::First)
-                        .header(false)
-                        // Own the scroll in a short dock and stop on a whole slot. The strips scroll separately.
-                        .sizing(Sizing::FillWidth)
-                        .columns(columns.clone())
-                        .activate(ActivateOn::Click)
-                        .menu_on_click(true)
-                        .reorder(ReorderRule::new().onto_row())
-                        .tooltip("Effect: click to open, drag to reorder, right-click for presets and more")
-                        .automation_key("mixer.effects")
-                });
-                list.show_items(ui, &source, &mut |&s, icx| {
-                    let key = format!("mixer.slot{s}");
-                    let Some(fx) = ins.effects.get(s) else {
-                        return ListRow::new(format!("Slot {}", s + 1))
-                            .row_surface(SurfaceKind::Sunken)
+                let rack = widgets::built_apart(|| Stack::new().fill_width().gap(Gap::Tight).room_height(middle).scroll(Scroll::vertical()));
+                rack.show(ui, |ui, _| {
+                    let list = widgets::built_apart(|| {
+                        List::<usize>::new("Effects")
+                            .select(SelectMode::None)
+                            // A rack selects nothing, so the keyboard arrives on its first slot.
+                            .lead_on_open(LeadOnOpen::First)
+                            .header(false)
+                            // Own the scroll in a short dock and stop on a whole slot. The strips scroll separately.
+                            .sizing(Sizing::FillWidth)
+                            .columns(columns.clone())
+                            .activate(ActivateOn::Click)
+                            .menu_on_click(true)
+                            .reorder(ReorderRule::new().onto_row())
+                            .tooltip("Effect: click to open, drag to reorder, right-click for presets and more")
+                            .automation_key("mixer.effects")
+                    });
+                    let shown = list.show_items(ui, &source, &mut |&s, icx| {
+                        let key = format!("mixer.slot{s}");
+                        let Some(fx) = ins.effects.get(s) else {
+                            return ListRow::new(format!("Slot {}", s + 1))
+                                .row_surface(SurfaceKind::Sunken)
+                                .layer(true)
+                                .ink(RowInk::Muted)
+                                .automation_key(key)
+                                .tooltip("Empty slot: click to add an effect, or to paste the one copied")
+                                .cells(icx.cells())
+                                .state(icx.row.clone());
+                        };
+                        let mix = format!("{key}.mix");
+                        let reading = widgets::percent(fx.mix);
+                        let dial = AngleDial::new(Bind::given(f64::from(fx.mix)).reset(1.0))
+                            .range(0.0..=1.0)
+                            .step(0.001)
+                            .key_step(0.01)
+                            .drag(DialDrag::Relative)
+                            .sweep(135.0)
+                            .fill(DialFill::FromStart)
+                            .label("Effect mix")
+                            .tooltip(format!("Effect mix: {reading} of the signal goes through the effect"))
+                            .value_text(reading)
+                            .automation_key(mix.clone());
+                        let (mixes, ctx) = (&mixes, &ctx);
+                        // A bypassed effect's name is dimmed.
+                        ListRow::new(effect_name(fx).to_owned())
                             .layer(true)
-                            .ink(RowInk::Muted)
-                            .automation_key(key)
-                            .tooltip("Empty slot: click to add an effect, or to paste the one copied")
+                            .ink(if fx.enabled { RowInk::Normal } else { RowInk::Muted })
+                            .automation_key(key.clone())
+                            .tooltip("Effect: click to open, drag to reorder, right-click for presets and more")
                             .cells(icx.cells())
-                            .state(icx.row.clone());
-                    };
-                    let mix = format!("{key}.mix");
-                    let reading = widgets::percent(fx.mix);
-                    let dial = AngleDial::new(Bind::given(f64::from(fx.mix)).reset(1.0))
-                        .range(0.0..=1.0)
-                        .step(0.001)
-                        .key_step(0.01)
-                        .drag(DialDrag::Relative)
-                        .sweep(135.0)
-                        .fill(DialFill::FromStart)
-                        .label("Effect mix")
-                        .tooltip(format!("Effect mix: {reading} of the signal goes through the effect"))
-                        .value_text(reading)
-                        .automation_key(mix.clone());
-                    let (mixes, ctx) = (&mixes, &ctx);
-                    // A bypassed effect's name is dimmed.
-                    ListRow::new(effect_name(fx).to_owned())
-                        .layer(true)
-                        .ink(if fx.enabled { RowInk::Normal } else { RowInk::Muted })
-                        .automation_key(key.clone())
-                        .tooltip("Effect: click to open, drag to reorder, right-click for presets and more")
-                        .cells(icx.cells())
-                        .state(icx.row.clone())
-                        // Lift occupied slots, including bypassed ones, above the empty rows.
-                        .row_surface(SurfaceKind::Raised)
-                        .striped(true)
-                        .toggle(ToggleCell::new(ENABLED, ToggleFace::Lamp, ToggleState::of(fx.enabled), "Switch {row} on or off").key(format!("{key}.enabled")))
-                        .trailing_field(dial, move |out| {
-                            // The list's measuring run shows the row too; the dial it shows there is not the one on screen.
-                            if measure::effect(ctx, "mixer::mix") {
-                                mixes.borrow_mut().push((s, mix, out));
-                            }
-                        })
+                            .state(icx.row.clone())
+                            // Lift occupied slots, including bypassed ones, above the empty rows.
+                            .row_surface(SurfaceKind::Raised)
+                            .striped(true)
+                            .toggle(ToggleCell::new(ENABLED, ToggleFace::Lamp, ToggleState::of(fx.enabled), "Switch {row} on or off").key(format!("{key}.enabled")))
+                            .trailing_field(dial, move |out| {
+                                // The list's measuring run shows the row too; the dial it shows there is not the one on screen.
+                                if measure::effect(ctx, "mixer::mix") {
+                                    mixes.borrow_mut().push((s, mix, out));
+                                }
+                            })
+                    });
+                    equalizer(ui, desk, insert, ins.eq);
+                    delay_row(ui, desk, insert, ins.delay_ms);
+                    shown
                 })
+                .inner
             },
         );
+        output_row(ui, insert);
+        let Some(shown) = shown else { return };
         for event in &shown.events {
             match event {
                 CollectionEvent::Activate(s) if *s < count => desk.act(Act::Open(insert, *s)),
@@ -1424,9 +1495,6 @@ fn effects(ui: &mut Ui, desk: &Desk<'_>, width: LeastWidth, search: &mut String)
                 _ => {}
             }
         }
-        equalizer(ui, desk, insert, ins.eq);
-        delay_row(ui, desk, insert, ins.delay_ms);
-        output_row(ui, desk, insert);
         for (s, mix, out) in mixes.into_inner() {
             for (value, drag) in gesture::steps(&out.events, &mix) {
                 desk.exec("mixer.effect", with_drag(json!({"insert": insert, "slot": s, "mix": value as f32}), drag));

@@ -24,7 +24,9 @@ Work down the list.
    the device was unplugged), LoopCraft tries to open it again every 2 seconds, on the system
    default device if the chosen one is gone, and the status line says "Audio output back" when it
    is. If it comes back at another sample rate, installed plugins are loaded again, which may wait
-   until the window is shown. To use a device you have just plugged in, pick it as the output device; press
+   until the window is shown. With the output device on **Automatic (best driver)**, an audio
+   interface that is connected plays through its own ASIO driver, and one you plug in is picked up
+   within a few seconds, once the song is stopped. Otherwise pick it as the output device; press
    **Rescan devices** if it is not listed. **Test tone** plays a short note on the selected
    channel.
 7. **Crackle?** Raise the buffer size on the same tab. Smaller is more immediate, larger is safer.
@@ -40,8 +42,11 @@ Work down the list.
   offset** by hand: positive moves takes earlier.
 - **"Nothing heard":** the measurement did not hear its sweep. Turn the input and the output up,
   check that the input channel chosen is the one the cable goes into, and keep the room quiet.
-- **Recording did not start:** the hint bar says why; usually there is no input device. Choose one
+- **Recording did not start:** the message and the hint bar say why; usually there is no input device. Choose one
   under **Options ▸ Audio settings** and press **Rescan devices** after plugging it in.
+- **"Nothing was recorded":** the take could not begin, so the song stopped; see **Recording did not start** below.
+  An interface heard through its ASIO driver is also played through it, whichever of its devices
+  is chosen as the output, so another program that left it at another sample rate does no harm.
 - **Monitoring switches itself off:** the input runs at another sample rate than the output. Set
   both to one rate in the system's sound settings, or choose the output's rate under **Sample rate**.
 - **Feedback when monitoring:** use headphones, or switch **Monitor input** off.
@@ -76,6 +81,12 @@ project: save it.
 
 Each save also keeps the version it replaced as a backup. **Options ▸ File settings** lists them,
 newest first; click one to open it.
+
+## A plugin crashes
+
+On Windows a plugin whose code crashes while LoopCraft calls it is stopped, and LoopCraft goes on: an
+instrument falls silent, an effect lets its sound past unchanged, and the hint bar names it. Remove it and add it
+again to use it. A plugin that crashes on a thread of its own, or on macOS and Linux, still ends the program.
 
 ## A plugin with a big library loses sounds or crashes
 

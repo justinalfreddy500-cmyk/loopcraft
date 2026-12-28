@@ -25,7 +25,8 @@ use std::time::Duration;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, Sample, SizedSample};
-use loopcraft_ui_egui::{AudioRecorder, InputInfo, Latency, Monitored, TakeFile};
+use loopcraft_plugins::asio;
+use loopcraft_ui_egui::{AudioRecorder, InputInfo, Latency, Monitored, MonitoredInput, TakeFile};
 
 use crate::song_clock::SongClock;
 
@@ -60,11 +61,11 @@ struct Shared {
     clock: Arc<SongClock>,
 }
 
-/// Input channel `channel` (and the next, as a stereo pair) goes into `ring`.
+/// The inputs that are passed on, and the one whose level is told: its channel, and whether the next
+/// one goes with it.
 struct Tap {
-    ring: Arc<loopcraft_audio::MonitorRing>,
-    channel: usize,
-    stereo: bool,
+    inputs: Vec<MonitoredInput>,
+    level: (usize, bool),
 }
 
 /// The open input: its device and format, and the thread that owns the stream.
@@ -86,20 +87,56 @@ impl Open {
 }
 
 pub struct CpalIn {
-    /// The chosen device's name, kept current by the audio settings; empty is the system default.
+    /// The chosen device's name, kept current by the audio settings; one that is not connected is the system default.
     device: Arc<Mutex<String>>,
     waker: Option<Waker>,
     open: Option<Open>,
     /// A take runs; monitoring is on.
     taking: bool,
     monitoring: bool,
-    /// Opened ahead of a take, during its count-in.
+    /// Opened ahead of a take, during its count-in, or for the armed track's meter.
     warmed: bool,
+    /// The device that did not open when warmed: asked every frame, it is not tried again until
+    /// another is chosen or the input is let go.
+    unopened: Option<String>,
     /// What the input was the last time it was open, by device name: its latency stays known.
     last: Option<(String, InputInfo)>,
     /// An in-flight background format probe so ALSA/PulseAudio never blocks the interface thread.
     probe: Option<PendingProbe>,
     clock: Arc<SongClock>,
+}
+
+/// One block from the device: the level, the monitored channels, and the take's copy.
+fn take_block<T: SizedSample>(data: &[T], channels: usize, rate: f64, tx: &Sender<Msg>, shared: &Shared, tap: Option<&Tap>)
+where
+    f32: FromSample<T>,
+{
+    shared.block.store(u32::try_from(data.len() / channels).unwrap_or(u32::MAX), Ordering::Relaxed);
+    let mut peak = 0.0f32;
+    for frame in data.chunks(channels) {
+        let at = |c: usize| frame.get(c).map(|s| f32::from_sample(*s));
+        let of = |channel: usize, stereo: bool| {
+            let left = at(channel).unwrap_or(0.0);
+            (left, if stereo { at(channel + 1).unwrap_or(left) } else { left })
+        };
+        if let Some(tap) = tap {
+            // The level is of the channels picked: a guitar in the second input is not the voice's.
+            let (left, right) = of(tap.level.0, tap.level.1);
+            peak = peak.max(left.abs()).max(right.abs());
+            for input in &tap.inputs {
+                let (left, right) = of(input.channel, input.stereo);
+                input.ring.push(left, right);
+            }
+        } else {
+            peak = frame.iter().fold(peak, |peak, s| peak.max(f32::from_sample(*s).abs()));
+        }
+    }
+    shared.peak.fetch_max(peak.to_bits(), Ordering::Relaxed);
+    if shared.taking.load(Ordering::Relaxed) {
+        // The receiver is gone once the input has closed: nothing left to do with the block.
+        let _ = tx.send(Msg::Data(data.iter().map(|s| f32::from_sample(*s)).collect()));
+        shared.clock.capture(shared.clock.now(), data.len() / channels, rate);
+    }
 }
 
 fn stream<T: SizedSample>(
@@ -118,30 +155,22 @@ where
             *config,
             move |data: &[T], info: &cpal::InputCallbackInfo| {
                 let stamp = info.timestamp();
-                shared.block.store(u32::try_from(data.len() / channels).unwrap_or(u32::MAX), Ordering::Relaxed);
                 if let Some(late) = stamp.callback.checked_duration_since(stamp.capture) {
                     shared.delay.store((late.as_secs_f64() * rate) as u32, Ordering::Relaxed);
                 }
-                let mut peak = 0.0f32;
-                for frame in data.chunks(channels) {
-                    let at = |c: usize| frame.get(c).map(|s| f32::from_sample(*s));
-                    peak = frame.iter().fold(peak, |peak, s| peak.max(f32::from_sample(*s).abs()));
-                    if let Some(tap) = &tap {
-                        let left = at(tap.channel).unwrap_or(0.0);
-                        tap.ring.push(left, if tap.stereo { at(tap.channel + 1).unwrap_or(left) } else { left });
-                    }
-                }
-                shared.peak.fetch_max(peak.to_bits(), Ordering::Relaxed);
-                if shared.taking.load(Ordering::Relaxed) {
-                    // The receiver is gone once the input has closed: nothing left to do with the block.
-                    let _ = tx.send(Msg::Data(data.iter().map(|s| f32::from_sample(*s)).collect()));
-                    shared.clock.capture(shared.clock.now(), data.len() / channels, rate);
-                }
+                take_block(data, channels, rate, &tx, &shared, tap.as_ref());
             },
             |e| log::error!("audio input: {e}"),
             None,
         )
         .map_err(|e| e.to_string())
+}
+
+/// What keeps the input running until dropped.
+#[allow(dead_code)]
+enum Held {
+    Cpal(cpal::Stream),
+    Asio(asio::Guard),
 }
 
 /// The input device called `name`, or the default one when it is empty or not connected.
@@ -152,13 +181,38 @@ fn device(name: &str) -> Result<cpal::Device, String> {
         .ok_or_else(|| "no audio input device".into())
 }
 
-/// Opens the input at its own rate and channel count and starts it.
-fn start_stream(tx: Sender<Msg>, name: &str, shared: &Arc<Shared>, tap: Option<Tap>) -> Result<(cpal::Stream, cpal::StreamConfig), String> {
+/// Opens the input with its own channel count and starts it: at `wanted` Hz if it takes that, else (or
+/// for 0) at its own rate.
+fn start_stream(tx: Sender<Msg>, name: &str, wanted: u32, shared: &Arc<Shared>, tap: Option<Tap>) -> Result<(Held, cpal::StreamConfig), String> {
     use cpal::SampleFormat as F;
+    if let Some(driver) = name.strip_prefix(asio::PREFIX) {
+        // The rate is known once the driver is open; blocks only come with it open.
+        let hz = Arc::new(AtomicU32::new(48000));
+        let (s, rate) = (shared.clone(), hz.clone());
+        let take: asio::Input = Box::new(move |data: &[f32], channels: usize| {
+            take_block(data, channels.max(1), f64::from(rate.load(Ordering::Relaxed)), &tx, &s, tap.as_ref());
+        });
+        let (info, guard) = asio::record(driver, wanted, take)?;
+        if info.inputs == 0 {
+            return Err(format!("'{driver}' has no input"));
+        }
+        hz.store(info.rate, Ordering::Relaxed);
+        shared.delay.store(info.input_latency, Ordering::Relaxed);
+        let config = cpal::StreamConfig { channels: info.inputs, sample_rate: info.rate, buffer_size: cpal::BufferSize::Default };
+        return Ok((Held::Asio(guard), config));
+    }
     let device = device(name)?;
     let supported = device.default_input_config().map_err(|e| e.to_string())?;
-    let config: cpal::StreamConfig = supported.config();
+    let mut config: cpal::StreamConfig = supported.config();
     let s = shared.clone();
+    let takes = |rate: u32| {
+        let ranges = device.supported_input_configs().into_iter().flatten();
+        let mut fitting = ranges.filter(|range| range.channels() == supported.channels() && range.sample_format() == supported.sample_format());
+        fitting.any(|range| (range.min_sample_rate()..=range.max_sample_rate()).contains(&rate))
+    };
+    if wanted != 0 && wanted != config.sample_rate && takes(wanted) {
+        config.sample_rate = wanted;
+    }
     let stream = match supported.sample_format() {
         F::F32 => stream::<f32>(&device, &config, tx, s, tap),
         F::F64 => stream::<f64>(&device, &config, tx, s, tap),
@@ -174,12 +228,12 @@ fn start_stream(tx: Sender<Msg>, name: &str, shared: &Arc<Shared>, tap: Option<T
         other => Err(format!("unsupported sample format {other:?}")),
     }?;
     stream.play().map_err(|e| e.to_string())?;
-    Ok((stream, config))
+    Ok((Held::Cpal(stream), config))
 }
 
 /// The input thread: owns the stream, collects the takes, until told to close.
-fn run(tx: Sender<Msg>, rx: &Receiver<Msg>, ready: &Sender<Result<(u16, u32), String>>, name: &str, shared: &Arc<Shared>, tap: Option<Tap>) {
-    let (stream, config) = match start_stream(tx, name, shared, tap) {
+fn run(tx: Sender<Msg>, rx: &Receiver<Msg>, ready: &Sender<Result<(u16, u32), String>>, (name, wanted): (&str, u32), shared: &Arc<Shared>, tap: Option<Tap>) {
+    let (stream, config) = match start_stream(tx, name, wanted, shared, tap) {
         Ok(opened) => opened,
         Err(e) => {
             let _ = ready.send(Err(e));
@@ -218,7 +272,7 @@ fn run(tx: Sender<Msg>, rx: &Receiver<Msg>, ready: &Sender<Result<(u16, u32), St
 
 impl CpalIn {
     pub fn new(device: Arc<Mutex<String>>) -> Self {
-        CpalIn { device, waker: None, open: None, taking: false, monitoring: false, warmed: false, last: None, probe: None, clock: Arc::default() }
+        CpalIn { device, waker: None, open: None, taking: false, monitoring: false, warmed: false, unopened: None, last: None, probe: None, clock: Arc::default() }
     }
 
     /// Leaves out of a take what it captured while the song stood still, and puts silence where the song
@@ -238,14 +292,14 @@ impl CpalIn {
         self.device.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
-    /// Opens the chosen input, passing it on to `tap`.
-    fn open(&mut self, tap: Option<Tap>) -> Result<(), String> {
+    /// Opens the chosen input, passing it on to `tap`; at `wanted` Hz if it takes that (0: its own).
+    fn open(&mut self, tap: Option<Tap>, wanted: u32) -> Result<(), String> {
         let (tx, rx) = mpsc::channel();
         let (ready_tx, ready_rx) = mpsc::channel();
         let (data_tx, device, shared) = (tx.clone(), self.chosen(), Arc::new(Shared { clock: self.clock.clone(), ..Shared::default() }));
         let (name, held) = (device.clone(), shared.clone());
         let thread =
-            std::thread::Builder::new().name("lc-audio-in".into()).spawn(move || run(data_tx, &rx, &ready_tx, &name, &held, tap)).map_err(|e| e.to_string())?;
+            std::thread::Builder::new().name("lc-audio-in".into()).spawn(move || run(data_tx, &rx, &ready_tx, (&name, wanted), &held, tap)).map_err(|e| e.to_string())?;
         // A thread that ended without answering failed to open the device.
         let (channels, rate) = ready_rx.recv().map_err(|_| "the audio input could not be opened".to_string())??;
         self.open = Some(Open { device, channels, rate, shared, tx, thread });
@@ -267,7 +321,7 @@ impl AudioRecorder for CpalIn {
             return Err("a take is already being recorded".into());
         }
         if self.open.is_none() {
-            self.open(None)?;
+            self.open(None, 0)?;
         }
         let open = self.open.as_ref().ok_or("the audio input could not be opened")?;
         open.tx.send(Msg::Begin(file)).map_err(|_| "the audio input stopped unexpectedly".to_string())?;
@@ -280,11 +334,23 @@ impl AudioRecorder for CpalIn {
     }
 
     fn warm(&mut self, on: bool) {
-        if on && self.open.is_none() {
-            // A device that does not open says why when the take starts.
-            self.warmed = self.open(None).is_ok();
-        } else if !on && std::mem::take(&mut self.warmed) && !self.taking && !self.monitoring {
+        let idle = !self.taking && !self.monitoring;
+        if !on {
+            self.unopened = None;
+            if std::mem::take(&mut self.warmed) && idle {
+                self.close();
+            }
+            return;
+        }
+        let chosen = self.chosen();
+        // Another input was chosen since: the old one is let go.
+        if idle && self.open.as_ref().is_some_and(|open| open.device != chosen) {
             self.close();
+        }
+        if self.open.is_none() && self.unopened.as_ref() != Some(&chosen) {
+            // A device that does not open says why when the take starts.
+            self.warmed = self.open(None, 0).is_ok();
+            self.unopened = (!self.warmed).then_some(chosen);
         }
     }
 
@@ -371,10 +437,12 @@ impl AudioRecorder for CpalIn {
         self.close();
         self.monitoring = false;
         let Some(to) = to else { return Ok(()) };
-        if let Some(info) = self.input().filter(|info| info.latency.rate != 0 && info.latency.rate != to.rate) {
-            return Err(format!("the input runs at {} Hz and the output at {} Hz: monitoring needs both at one rate", info.latency.rate, to.rate));
+        // Asked for the output's rate: what it opened at is what counts, as a driver may keep its own.
+        self.open(Some(Tap { inputs: to.inputs, level: to.level }), to.rate)?;
+        if let Some(rate) = self.open.as_ref().map(|open| open.rate).filter(|rate| *rate != to.rate) {
+            self.close();
+            return Err(format!("the input runs at {rate} Hz and the output at {} Hz: monitoring needs both at one rate", to.rate));
         }
-        self.open(Some(Tap { ring: to.ring, channel: to.channel, stereo: to.stereo }))?;
         self.monitoring = true;
         Ok(())
     }
@@ -383,6 +451,10 @@ impl AudioRecorder for CpalIn {
 /// Queries the default capture format for `name`. On Linux/ALSA this calls `snd_pcm_open`, so the
 /// UI path runs it on a background thread through `CpalIn::start_input_probe`.
 fn probe_device(name: &str) -> Option<InputInfo> {
+    if let Some(driver) = name.strip_prefix(asio::PREFIX) {
+        let info = asio::probe(driver).ok()?;
+        return Some(InputInfo { channels: info.inputs, latency: Latency { frames: 0, rate: info.rate } });
+    }
     let config = device(name).ok()?.default_input_config().ok()?;
     Some(InputInfo { channels: config.channels(), latency: Latency { frames: 0, rate: config.sample_rate() } })
 }
@@ -399,6 +471,18 @@ impl Drop for CpalIn {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_monitored_input_is_handed_its_own_channel_and_the_level_is_of_the_one_picked() {
+        let ring = || Arc::new(loopcraft_audio::MonitorRing::new(16));
+        let (voice, guitar, both) = (ring(), ring(), ring());
+        let input = |ring: &Arc<loopcraft_audio::MonitorRing>, channel, stereo| MonitoredInput { ring: ring.clone(), channel, stereo };
+        let tap = Tap { inputs: vec![input(&voice, 0, false), input(&guitar, 1, false), input(&both, 0, true)], level: (1, false) };
+        let ((tx, _rx), shared) = (mpsc::channel(), Shared::default());
+        take_block(&[0.5f32, 0.25, 0.5, 0.25], 2, 48000.0, &tx, &shared, Some(&tap));
+        assert_eq!((voice.len(), voice.pop(), guitar.pop(), both.pop()), (2, Some((0.5, 0.5)), Some((0.25, 0.25)), Some((0.5, 0.25))));
+        assert_eq!(f32::from_bits(shared.peak.load(Ordering::Relaxed)), 0.25);
+    }
 
     #[test]
     fn async_probe_tracks_pending_stale_and_disconnected_probes() {

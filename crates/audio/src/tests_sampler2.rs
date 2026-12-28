@@ -421,7 +421,7 @@ fn a_sampler_that_asks_for_nothing_new_is_the_sampler_it_was() {
     // this sampler with its first parameters turned, and hold. Here, that every new parameter
     // comes at the setting that leaves the voice without anything to shape it with.
     assert!(super::sculpt::Sculpt::of(&Plugin::new(PluginKind::Sampler), 60.0, 0.5, false, 44100.0).is_none());
-    assert_eq!(PluginKind::Sampler.params().len(), sm::INTERPOLATION + 1);
+    assert_eq!(PluginKind::Sampler.params().len(), sm::POGO + 1);
 }
 
 #[test]

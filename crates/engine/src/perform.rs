@@ -80,7 +80,7 @@ pub struct Grid {
 impl Grid {
     pub fn of(project: &Project) -> Grid {
         let pads: Vec<(usize, &Clip)> =
-            project.clips.iter().enumerate().filter(|(_, c)| !matches!(c.source, ClipSource::Automation { .. }) && !c.frozen_original()).collect();
+            project.clips.iter().enumerate().filter(|(_, c)| !matches!(c.source, ClipSource::Automation { .. }) && !c.hidden()).collect();
         let sorted = |mut list: Vec<u32>| {
             list.sort_unstable();
             list.dedup();

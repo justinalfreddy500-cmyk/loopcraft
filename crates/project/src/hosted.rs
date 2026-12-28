@@ -3,6 +3,9 @@
 //! state the plugin last gave; a build or a computer without that plugin plays silence in its place
 //! and keeps the entry as it is, so that the project sounds again where the plugin is.
 
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
 use serde::{Deserialize, Serialize};
 
 /// The most bytes of a plugin's saved state a project keeps, as [`Hosted::state`] holds it.
@@ -32,6 +35,51 @@ impl Format {
     }
 }
 
+/// A plugin's saved state, in base64. Copies share it: every undo step holds the whole project, and
+/// a state may be megabytes long.
+#[derive(Clone, Debug, Default)]
+pub struct State(Arc<str>);
+
+impl State {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl std::ops::Deref for State {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<String> for State {
+    fn from(text: String) -> State {
+        State(text.into())
+    }
+}
+
+impl PartialEq for State {
+    fn eq(&self, other: &State) -> bool {
+        Arc::ptr_eq(&self.0, &other.0) || self.0 == other.0
+    }
+}
+
+impl Eq for State {}
+
+impl Serialize for State {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for State {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<State, D::Error> {
+        String::deserialize(deserializer).map(State::from)
+    }
+}
+
 /// Which installed plugin a [`crate::Plugin`] of a hosted kind is, and what it last said its state was.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Hosted {
@@ -44,12 +92,16 @@ pub struct Hosted {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub vendor: String,
     /// The state the plugin last saved, in base64 ([`encode`]); empty for its defaults.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub state: String,
+    #[serde(default, skip_serializing_if = "State::is_empty")]
+    pub state: State,
     /// Which loaded copy plays it: unique within the project, never 0 once it is loaded
     /// ([`crate::Project::sanitise`] hands out the missing ones).
     #[serde(default)]
     pub uid: u64,
+    /// It is only ever played on the audio thread, while no other plugin plays: for one that does
+    /// not get on with being played on several processor cores.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub serial: bool,
 }
 
 impl Hosted {
@@ -63,7 +115,7 @@ impl Hosted {
         if bytes.len() / 3 * 4 > MAX_STATE {
             return false;
         }
-        self.state = encode(bytes);
+        self.state = encode(bytes).into();
         true
     }
 }
@@ -84,29 +136,49 @@ impl crate::Project {
     /// Gives every hosted plugin a uid of its own, in place of a missing or shared one (a copied
     /// channel's, say). Answers how many it gave.
     pub fn give_uids(&mut self) -> usize {
-        let mut next = self.hosted().map(|h| h.uid).max().unwrap_or(0);
-        let (mut seen, mut given) = (std::collections::BTreeSet::new(), 0);
+        self.give_uids_beside(&BTreeSet::new())
+    }
+
+    /// [`crate::Project::give_uids`], with none of `used` among those it gives.
+    pub fn give_uids_beside(&mut self, used: &BTreeSet<u64>) -> usize {
+        let mut taken: BTreeSet<u64> = self.hosted().map(|h| h.uid).chain(used.iter().copied()).collect();
+        let (mut seen, mut given) = (BTreeSet::new(), 0);
         for h in self.hosted_mut() {
             if h.uid == 0 || !seen.insert(h.uid) {
-                next = next.saturating_add(1);
-                h.uid = next;
-                seen.insert(next);
+                h.uid = unused(&taken);
+                taken.insert(h.uid);
+                seen.insert(h.uid);
                 given += 1;
             }
         }
         given
     }
 
+    /// Gives another uid to every hosted plugin that has one of `used`: those of another project,
+    /// whose loaded copies these are not.
+    pub fn renew_uids(&mut self, used: &BTreeSet<u64>) {
+        for h in self.hosted_mut().filter(|h| used.contains(&h.uid)) {
+            h.uid = 0;
+        }
+        self.give_uids_beside(used);
+    }
+
     /// Whether every hosted plugin has a uid of its own ([`crate::Project::give_uids`] has nothing to do).
     pub fn uids_given(&self) -> bool {
-        let mut seen = std::collections::BTreeSet::new();
+        let mut seen = BTreeSet::new();
         self.hosted().all(|h| h.uid != 0 && seen.insert(h.uid))
     }
 
-    /// A uid no hosted plugin of the project has, for one that is added.
-    pub fn fresh_uid(&self) -> u64 {
-        self.hosted().map(|h| h.uid).max().unwrap_or(0).saturating_add(1)
+    /// A uid no hosted plugin of the project has and none of `used`, for one that is added.
+    pub fn fresh_uid(&self, used: &BTreeSet<u64>) -> u64 {
+        unused(&self.hosted().map(|h| h.uid).chain(used.iter().copied()).collect())
     }
+}
+
+/// The uid after the highest of `taken`, or the lowest that is free when there is none after it.
+fn unused(taken: &BTreeSet<u64>) -> u64 {
+    let after = taken.last().map_or(Some(1), |last| last.checked_add(1));
+    after.or_else(|| (1..u64::MAX).find(|uid| !taken.contains(uid))).unwrap_or(1)
 }
 
 const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -234,8 +306,25 @@ mod tests {
         let uids: Vec<u64> = back.hosted().map(|h| h.uid).collect();
         assert_eq!(uids, vec![7, 8, 9]);
         assert_eq!(back.channels[0].plugin.name(), "Synth");
-        assert_eq!(back.fresh_uid(), 10);
+        assert_eq!((back.fresh_uid(&BTreeSet::new()), back.fresh_uid(&BTreeSet::from([12]))), (10, 13));
         assert!(back.sanitise().is_empty(), "a sanitised project needs nothing more");
+        back.renew_uids(&BTreeSet::from([7, 9, 11]));
+        assert_eq!(back.hosted().map(|h| h.uid).collect::<Vec<_>>(), vec![12, 8, 13], "only those another project had");
+        // At the end of the numbers it goes back to the first that is free.
+        for h in back.hosted_mut() {
+            h.uid = u64::MAX;
+        }
+        assert_eq!((back.give_uids(), back.uids_given()), (2, true));
+    }
+
+    #[test]
+    fn copies_of_a_project_share_a_plugins_state_and_the_file_keeps_it_as_text() {
+        let h = Hosted { state: "TWFu".to_string().into(), ..Hosted::default() };
+        assert!(Arc::ptr_eq(&h.clone().state.0, &h.state.0));
+        let text = serde_json::to_string(&h).unwrap();
+        assert!(text.contains(r#""state":"TWFu""#), "{text}");
+        assert_eq!(serde_json::from_str::<Hosted>(&text).unwrap(), h);
+        assert!(!serde_json::to_string(&Hosted::default()).unwrap().contains("state"));
     }
 
     #[test]

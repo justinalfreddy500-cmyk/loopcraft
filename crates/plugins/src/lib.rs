@@ -11,9 +11,12 @@
 //! other threads hand their work to it ([`main_thread`]).
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+pub mod asio;
 pub mod clap;
+pub mod crew;
 mod editor;
 pub mod guard;
+mod key;
 pub mod main_thread;
 pub mod open_files;
 pub mod scan;
@@ -41,9 +44,13 @@ impl Loader for Host {
     }
 }
 
-/// Makes this crate what loads installed plugins for the render.
+/// Makes this crate what loads installed plugins for the render, and gives the render threads to
+/// share its blocks out to.
 pub fn install() {
     hosted::set_loader(Box::new(Host));
+    if let Some(threads) = crew::Threads::start() {
+        loopcraft_audio::set_crew(threads);
+    }
 }
 
 /// Names the calling thread, the interface's, the one plugins are made and shown on.
@@ -56,6 +63,54 @@ static WAKER: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
 /// Sets what wakes the interface when a plugin leaves it work (a repaint request).
 pub fn set_waker(wake: impl Fn() + Send + Sync + 'static) {
     let _ = WAKER.set(Box::new(wake));
+}
+
+/// Ends the program, all of its own work done. On Windows at once: the usual way out runs every
+/// loaded plugin's unloading code after its threads were stopped, and one that waits for such a
+/// thread keeps the program, and the audio device it holds, from ever ending. Main thread.
+pub fn leave(code: i32) -> ! {
+    use std::io::Write as _;
+    main_thread::pump();
+    log::logger().flush();
+    let _ = std::io::stdout().flush();
+    #[cfg(windows)]
+    // SAFETY: ends this process; nothing of it is used after.
+    unsafe {
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+        TerminateProcess(GetCurrentProcess(), code.cast_unsigned());
+    }
+    std::process::exit(code)
+}
+
+static EDITED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A plugin says its state is no longer the one the project holds: its user changed something.
+pub(crate) fn edited() {
+    EDITED.store(true, std::sync::atomic::Ordering::Release);
+    wake();
+}
+
+/// Whether a plugin was edited in its own editor since last asked.
+pub fn take_edited() -> bool {
+    EDITED.swap(false, std::sync::atomic::Ordering::AcqRel)
+}
+
+static LATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A loaded plugin is late by another number of frames than it was.
+pub(crate) fn late() {
+    LATE.store(true, std::sync::atomic::Ordering::Release);
+    wake();
+}
+
+/// Whether a plugin changed how late its sound is since last asked.
+pub fn take_late() -> bool {
+    LATE.swap(false, std::sync::atomic::Ordering::AcqRel)
+}
+
+/// The plugins that crashed and were stopped since last asked, by name.
+pub fn take_stopped() -> Vec<String> {
+    guard::take_stopped()
 }
 
 pub(crate) fn wake() {
@@ -84,6 +139,8 @@ pub fn idle() {
         }
     }
     editor::idled(next);
+    #[cfg(windows)]
+    editor::serve();
 }
 
 /// Which of our windows holds the editor of each copy.
@@ -93,6 +150,14 @@ static WINDOWS_OF: std::sync::Mutex<Vec<(u64, isize)>> = std::sync::Mutex::new(V
 #[cfg(windows)]
 fn window_of(handle: u64) -> Option<isize> {
     WINDOWS_OF.lock().ok()?.iter().find(|(h, _)| *h == handle).map(|(_, w)| *w)
+}
+
+/// Puts the editor windows away while the app asks something, and brings them back after.
+pub fn put_editors_away(away: bool) {
+    #[cfg(windows)]
+    editor::put_away(away);
+    #[cfg(not(windows))]
+    let _ = away;
 }
 
 /// Titles the editor window of `handle` and sets whether it is Detached.

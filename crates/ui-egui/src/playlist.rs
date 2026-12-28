@@ -50,6 +50,7 @@ mod clips;
 mod corner;
 mod pointers;
 mod strip;
+pub(crate) mod takes;
 mod tracks;
 use crate::{autocurve, widgets};
 use std::collections::BTreeMap;
@@ -363,6 +364,8 @@ pub(crate) struct TrackMenu {
     pub track: usize,
     /// Only the audio input list, as opened by the header's input button.
     pub input: bool,
+    /// Only the record points and when the input is heard, as opened by the header's speaker.
+    pub record: bool,
     /// Where the menu hangs.
     pub at: Rect,
     /// It opened from the colour strip.
@@ -393,6 +396,9 @@ struct Painting {
     /// How many copies from the first the stroke has laid up to, back (negative) or forward.
     last: i64,
 }
+
+/// The room an audio clip's menu takes, in points.
+const AUDIO_MENU_HEIGHT: f32 = 730.0;
 
 /// The clip menu while it is open: the clip, the song position it was opened at and where it hangs.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -902,10 +908,22 @@ pub(crate) fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
     // changes its header without touching the project or the lanes' clip membership.
     let song = (app.desk.project_generation(), revision);
     let armed = app.session.view.arrange.armed;
-    let monitored = app.session.monitor_input.then(|| crate::prefs::stored().monitor_track as usize);
-    let track_rows = derived(ui.ctx(), egui::Id::unique("playlist.trackRows"), &(song, armed, monitored), || tracks::rows(&project, armed, monitored));
+    let monitored: Vec<usize> = app.session.live_inputs().into_iter().map(|(insert, _)| insert).collect();
+    let heard = monitored.clone();
+    let stacks = derived(ui.ctx(), egui::Id::unique("playlist.takes"), &song, || loopcraft_engine::takes::stacks(&project));
+    let open = takes::Open::of(&project, &stacks, app.session.view.arrange.takes);
+    let shows = open.as_ref().map(|open| open.track);
+    let track_rows = derived(ui.ctx(), egui::Id::unique("playlist.trackRows"), &(song, armed, monitored, shows), || {
+        let with_takes: Vec<usize> = stacks.iter().map(|stack| stack.track).collect();
+        tracks::rows(&project, armed, &heard, &with_takes, shows)
+    });
     let clip_indices = derived(ui.ctx(), egui::Id::unique("playlist.clipIndices"), &song, || clips::by_track(&project, project.tracks.len()));
-    let infos: Vec<TrackInfo<'_>> = track_rows.infos();
+    // A track keeps its index as its key: the takes stand between the tracks with keys of their own.
+    let mut infos: Vec<TrackInfo<'_>> = track_rows.infos();
+    if let Some(open) = &open {
+        let after = (open.track + 1).min(infos.len());
+        infos.splice(after..after, open.infos());
+    }
     let groups = track_rows.groups();
     // Resolve a hidden row before reading keys so a fold alone never extends the selection.
     let has_cursor_track = app.playlist.visible_cursor_track(&project).is_some();
@@ -939,6 +957,7 @@ pub(crate) fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
     let mut stack_out: Option<CollectionResponse<TrackId, craft::timeline::ui::stack::TrackEvent>> = None;
     let mut ruler_out: Option<TimelineRulerResponse> = None;
     let mut rows = Vec::new();
+    let mut take_rows: Vec<takes::Row> = Vec::new();
     let mut dropped: Option<craft::timeline::ui::TimelineDrop<DragPayload>> = None;
     // Files dragged in from Windows: they land where they are let go, as the browser's do.
     let mut dropped_files: Option<craft::timeline::ui::TimelineDrop<craft::ui::contract::OsFiles>> = None;
@@ -1069,9 +1088,9 @@ pub(crate) fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
                             // Let TrackStack choose the rows to build, including any it needs for
                             // focus or measurement. Keep each lane only for this run of the stack
                             // so edits, previews and scrolling always use the current project.
-                            let (session, project) = (&app.session, project.as_ref());
+                            let (session, project, stacks) = (&app.session, project.as_ref(), stacks.as_slice());
                             let datas: Vec<_> = clip_indices.iter().enumerate().map(|(track, indices)| {
-                                LazyCell::new(move || clips::lane_data(session, project, revision, track, indices))
+                                LazyCell::new(move || clips::lane_data(session, project, revision, track, indices, stacks))
                             }).collect();
                             let lanes: Vec<_> = datas.iter().map(|data| LazyCell::new(move || (data.clips(), data.content(), data.has_lines()))).collect();
                             // Closures of a concrete type (no drop code), so the rows can borrow them for the data's own borrow.
@@ -1103,12 +1122,17 @@ pub(crate) fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
                             } else {
                                 stack
                             };
-                            let out = stack.show_items(ui, &source, &mut |key, icx| {
+                            let mut out = stack.show_items(ui, &source, &mut |key, icx| {
                                 if let Some(group) = TrackGroup::find(&groups, *key) {
                                     let id = tracks::group_at(&groups, *key).unwrap_or_default();
                                     return TrackRow::group(group, icx.cells().to_vec()).automation_key(format!("playlist.group{id}"));
                                 }
-                                let row = infos.iter().position(|track| track.id == *key).unwrap_or(0);
+                                let place = infos.iter().position(|track| track.id == *key).unwrap_or(0);
+                                if takes::is_take(*key) {
+                                    return TrackRow::new(&infos[place], icx.cells().to_vec(), ClipLane::new(&[]), false, false)
+                                        .automation_key(format!("playlist.take{}", place.saturating_sub(shows.map_or(0, |track| track + 1))));
+                                }
+                                let row = key.0 as usize;
                                 let (clips, content, has_lines) = &*lanes[row];
                                 let lane = with_tool(ClipLane::new(clips), tool)
                                     .track(*key)
@@ -1125,17 +1149,32 @@ pub(crate) fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
                                 let lane = if *has_lines { lane.lines(&lines[row], None).inset_lines(true) } else { lane };
                                 // The lane's parts are the row's (the row draws the lane), so the row
                                 // carries the tool's hint: a clip's menu arrow and handles say it too.
-                                TrackRow::new(&infos[row], icx.cells().to_vec(), lane, false, false)
+                                TrackRow::new(&infos[place], icx.cells().to_vec(), lane, false, false)
                                     .automation_key(format!("playlist.track{row}"))
                                     .tooltip(tool_hint)
                             });
+                            // What the pointer does on a take is the takes' own.
+                            out.events.retain(|event| match event {
+                                CollectionEvent::Item(key, _) => !takes::is_take(*key),
+                                CollectionEvent::ContextMenu(request) => !takes::is_take(request.key),
+                                _ => true,
+                            });
+                            take_rows = out
+                                .shown
+                                .iter()
+                                .filter(|row| takes::is_take(row.key))
+                                .filter_map(|row| {
+                                    let lane = row.cells.iter().find(|(column, _)| *column == LANE)?.1;
+                                    Some(takes::Row { key: row.key, lane, visible: row.visible_rect })
+                                })
+                                .collect();
                             // The tracks' rows as they were laid out, for the drop layer and the view's overlay:
                             // a group's header row takes no drop.
                             let area = out.response.rect;
                             let shown: Vec<TimelineRow> = out
                                 .shown
                                 .iter()
-                                .filter(|row| TrackGroup::find(&groups, row.key).is_none())
+                                .filter(|row| TrackGroup::find(&groups, row.key).is_none() && !takes::is_take(row.key))
                                 .filter_map(|row| {
                                     let lane = row.cells.iter().find(|(column, _)| *column == LANE)?.1;
                                     let kind = infos.iter().find(|track| track.id == row.key).map_or(TrackKind::Audio, |track| track.kind);
@@ -1173,6 +1212,9 @@ pub(crate) fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
             });
         },
     );
+    if let Some(open) = open.as_ref().filter(|_| takes::is_take(cursor.1)) {
+        cursor.1 = open.past(cursor_before.1, project.tracks.len());
+    }
     (app.playlist.view, app.playlist.cursor, app.playlist.track_scroll) = (view, cursor, scroll);
 
     let grid = stack_out.as_ref().and_then(|out| {
@@ -1182,7 +1224,7 @@ pub(crate) fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
         // A docked bar only takes space when the collection has enough rows to scroll.
         Some(out.response.rect.with_min_x(lane.left().max(row.visible_rect.left())).with_max_x(lane.right().min(row.visible_rect.right())))
     });
-    let hovered = stack_out.as_ref().and_then(|out| out.hovered).filter(|key| TrackGroup::find(&groups, *key).is_none()).map(|track| track.0 as usize);
+    let hovered = stack_out.as_ref().and_then(|out| out.hovered).filter(|key| TrackGroup::find(&groups, *key).is_none() && !takes::is_take(*key)).map(|track| track.0 as usize);
     let stack_response = stack_out.as_ref().map(|out| out.response.clone());
     app.playlist.quantize_grid = grid.zip(stack_response.as_ref()).map(|(rect, stack)| (stack.id, stack.layer_id, rect.intersect(ui.clip_rect())));
     app.playlist.zoom_wheel(ui.ctx(), view_before_wheel, end);
@@ -1212,6 +1254,12 @@ pub(crate) fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
     {
         let x0 = grid.left() - ticks(app.playlist.view.start) as f32 * app.playlist.px_per_tick();
         live_take(&ui.painter_at(grid.intersect(row.visible_rect)), row.rect, x0, app.playlist.px_per_tick(), &app.rec.live);
+    }
+    if let (Some(open), Some(grid)) = (&open, grid) {
+        let ppt = app.playlist.px_per_tick();
+        let axis = takes::Axis { x0: grid.left() - ticks(app.playlist.view.start) as f32 * ppt, ppt };
+        take_rows.iter_mut().for_each(|row| row.visible = row.visible.intersect(grid));
+        takes::show(app, ui, &project, open, &take_rows, axis, song_mode.then_some(song_tick as f32));
     }
     if let Some(out) = &stack_out {
         // A picked color fills the whole header. Added light, so the name stays readable.
@@ -1333,7 +1381,7 @@ fn lane_events(
                     app.playlist.group_menu = Some(GroupMenu { group, at: Rect::from_min_size(at, Vec2::ZERO) });
                     continue;
                 }
-                app.playlist.track_menu = Some(TrackMenu { track: request.key.0 as usize, at: Rect::from_min_size(at, Vec2::ZERO), colour: false, routing: false, input: false });
+                app.playlist.track_menu = Some(TrackMenu { track: request.key.0 as usize, at: Rect::from_min_size(at, Vec2::ZERO), colour: false, routing: false, input: false, record: false });
             }
             _ => {}
         }
@@ -1355,7 +1403,7 @@ fn reveal_cell(list: &mut View, ui: &Ui, grid: Rect, divisions: &dyn TimeDivisio
     let mut top = 0.0;
     for i in 0..rows.len() {
         let key = rows.key(i);
-        let height = rows.tracks.get(key.0 as usize).filter(|row| row.id == key).map_or(sizes.least, |row| sizes.height_of(row));
+        let height = rows.tracks.iter().find(|row| row.id == key).map_or(sizes.least, |row| sizes.height_of(row));
         if key == track {
             list.track_scroll.y = list.track_scroll.y.max(f64::from(top + height - grid.height())).min(f64::from(top));
             break;
@@ -1378,7 +1426,7 @@ fn cursor_moved(app: &mut LoopcraftApp, project: &Project, before: (Tick, TrackI
             .clips
             .iter()
             .enumerate()
-            .filter(|(_, c)| !c.frozen_original() && rows.contains(&c.track) && tracks::in_sight(project, c.track) && c.start < last && c.end() > first);
+            .filter(|(_, c)| !c.hidden() && rows.contains(&c.track) && tracks::in_sight(project, c.track) && c.start < last && c.end() > first);
         app.playlist.selected = loopcraft_engine::workspace::grouped(project, inside.map(|(i, _)| i).collect(), true);
     } else if app.playlist.anchor.take().is_some() {
         app.playlist.selected.clear();
@@ -1530,13 +1578,14 @@ fn run(app: &mut LoopcraftApp, project: &Project, command: Fired, hovered: Optio
 fn menus(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project, stack: Option<&Response>, ruler: Option<&Response>) {
     if let (Some(menu), Some(opener)) = (app.playlist.track_menu, stack) {
         let mut open = true;
-        let (caption, key) = if menu.input { ("Audio input source", "inputMenu") } else if menu.routing { ("Mixer routing", "routingMenu") } else { ("Track", "menu") };
+        let (caption, key) = if menu.input { ("Audio input source", "inputMenu") } else if menu.record { ("Record and monitor", "recordMenu") } else if menu.routing { ("Mixer routing", "routingMenu") } else { ("Track", "menu") };
         let shown = Menu::context(caption, opener)
             .automation_key(format!("playlist.track{}.{key}", menu.track))
             .anchor(Anchor::Rect(menu.at))
             .open(Bind::bound(&mut open))
             .show(ui, |ui, _| {
                 if menu.input { tracks::input_source_menu(app, ui, project, menu.track); }
+                else if menu.record { tracks::record_menu(app, ui, project, menu.track); }
                 else if menu.routing { tracks::routing_menu(app, ui, project, menu.track); }
                 else { tracks::menu(app, ui, project, menu.track); }
             });
@@ -1557,11 +1606,19 @@ fn menus(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project, stack: Option<&
     }
     if let (Some(menu), Some(opener)) = (app.playlist.clip_menu, stack) {
         let mut open = true;
+        let audio = project.clips.get(menu.clip).is_some_and(|clip| matches!(clip.source, ClipSource::Audio { .. }));
+        let window = ui.ctx().content_rect();
+        let top = (window.bottom() - AUDIO_MENU_HEIGHT).max(window.top());
+        // An audio clip's menu is long: beside a clip low in the window it starts higher, to be in sight whole.
+        let from = if audio && menu.rect.bottom() > top { Rect::from_min_size(egui::pos2(menu.rect.right(), top), Vec2::ZERO) } else { menu.rect };
         let shown = Menu::context("Clip", opener)
             .automation_key("playlist.menu")
-            .anchor(Anchor::Rect(menu.rect))
+            .anchor(Anchor::Rect(from))
             .open(Bind::bound(&mut open))
-            .show(ui, |ui, _| clips::menu(app, ui, project, menu.clip, menu.at));
+            .show(ui, |ui, _| {
+                // Its rows are many: small ones fit the height of a laptop's screen.
+                with_env(ui, |env| env.size = audio.then_some(craft::theme::ControlSize::Sm), |ui| clips::menu(app, ui, project, menu.clip, menu.at))
+            });
         if !open || shown.output.closed.is_some() {
             app.playlist.clip_menu = None;
         }
@@ -2772,6 +2829,7 @@ mod tests {
         assert!(rig.app().session.view.piano.dialog.is_none());
         assert_eq!(rig.app().session.project, pitched);
         rig.click(&menu);
+        rig.click("playlist.menu.stretching");
         rig.click("playlist.menu.resample");
         let new = &rig.app().session.project.clips[0];
         assert!(new.audio.resample && new.audio.keep_length && new.len == pitched.clips[0].len);

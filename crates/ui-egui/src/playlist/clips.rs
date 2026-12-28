@@ -291,7 +291,7 @@ pub(super) fn by_track(project: &Project, tracks: usize) -> Vec<Vec<usize>> {
     let mut lanes = vec![Vec::new(); tracks];
     for (index, clip) in project.clips.iter().enumerate() {
         if let Some(lane) = lanes.get_mut(clip.track)
-            && !clip.frozen_original()
+            && !clip.hidden()
         {
             lane.push(index);
         }
@@ -304,7 +304,14 @@ pub(super) fn by_track(project: &Project, tracks: usize) -> Vec<Vec<usize>> {
 /// and "(frozen)" suffixes, in its own colour, faint when it or its track is muted; an audio clip
 /// with its sample and its handles; an automation clip with its curve, from where the clip's
 /// trim puts the curve's start on the song's axis.
-pub(super) fn lane_data<'a>(session: &loopcraft_engine::Session, project: &'a Project, revision: u64, track: usize, indices: &[usize]) -> ClipLaneData<'a> {
+pub(super) fn lane_data<'a>(
+    session: &loopcraft_engine::Session,
+    project: &'a Project,
+    revision: u64,
+    track: usize,
+    indices: &[usize],
+    stacks: &[loopcraft_engine::takes::Stack],
+) -> ClipLaneData<'a> {
     // A muted group mutes its tracks, unless a solo of the track holds.
     let track_muted = !project.track_audible(track);
     // A folded group's tracks show no clips.
@@ -313,6 +320,7 @@ pub(super) fn lane_data<'a>(session: &loopcraft_engine::Session, project: &'a Pr
     for &i in indices {
         let Some(clip) = project.clips.get(i) else { continue };
         let (mut name, color) = super::clip_name(project, &clip.source);
+        let color = super::takes::color_of(project, stacks, clip).unwrap_or(color);
         if clip.audio.gain != 0.0 {
             name = format!("{name}  {:+.1} dB", clip.audio.gain);
         }
@@ -748,164 +756,434 @@ pub(super) fn menu(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project, clip:
     let Some(c) = project.clips.get(clip) else { return };
     let tick = grid::app_tick(at).round().clamp(0.0, u32::MAX as f32) as u32;
     let group = if app.playlist.selected.contains(&clip) { app.playlist.selected.clone() } else { vec![clip] };
-    let playhead = app.transport.tick as u32;
-    let mut action: Option<(&str, Value)> = None;
-    // A tool that asks for numbers first: its dialog, and what it opens on.
-    let mut dialog: Option<(&str, Value)> = None;
-    let mut alike = false;
-    let item = |ui: &mut Ui, id: &str, label: &str, enabled: bool| {
-        MenuItem::new(label.to_owned()).automation_key(format!("{MENU}.{id}")).enabled(enabled).show(ui).ran
+    let at = Opened { clip, group, tick, playhead: app.transport.tick as u32 };
+    let picked = match c.source {
+        ClipSource::Audio { channel } => audio_rows(app, ui, project, c, channel, &at),
+        _ => {
+            let edited = edit_rows(app, ui, project, c, &at);
+            let own = match c.source {
+                ClipSource::Automation { index } => automation_rows(ui, index, &at),
+                _ => None,
+            };
+            Divider::horizontal().show(ui);
+            edited.or(own).or(select_rows(ui)).or(select_source(ui, "Select all of this source"))
+        }
     };
+    match picked {
+        Some(Pick::Run(command, params)) => {
+            let ran = app.clip_command(command, params);
+            if ran.is_some() && matches!(command, "playlist.selectStacked" | "playlist.selectOverlapping") {
+                // Subsequent editing keys operate on the new selection even when the pointer
+                // has already moved away from the menu.
+                app.playlist.focus_selection = true;
+            }
+            // The corrector's window opens at once: it is what the item was for.
+            if command == "playlist.pitchCorrect"
+                && let Some(out) = ran
+                && let (Some(insert), Some(slot)) = (out["insert"].as_u64(), out["slot"].as_u64())
+            {
+                app.open_plugin(crate::PluginTarget::Effect(insert as usize, slot as usize));
+            }
+        }
+        Some(Pick::Dialog(tool, given)) => crate::pianotools::open(app, tool, &given),
+        Some(Pick::Rename(name, params)) => app.ask("Rename audio clip", &name, "channel.set", params),
+        Some(Pick::Window(channel)) => app.open_plugin(crate::PluginTarget::Channel(channel)),
+        Some(Pick::Delete) => {
+            app.playlist.selected.clear();
+            app.exec("playlist.removeClips", json!({"clips": at.group, "inSight": true}));
+        }
+        Some(Pick::Alike) => {
+            let alike = |other: &Clip| other.source == c.source && super::tracks::in_sight(project, other.track);
+            app.playlist.selected = project.clips.iter().enumerate().filter(|(_, other)| alike(other)).map(|(i, _)| i).collect();
+        }
+        None => {}
+    }
+}
+
+/// What the clip menu was opened on.
+struct Opened {
+    clip: usize,
+    /// The selection when the clip is part of it, else the clip.
+    group: Vec<usize>,
+    /// Where on the song's axis the menu was opened.
+    tick: u32,
+    playhead: u32,
+}
+
+/// What a row of the clip menu asks for.
+enum Pick {
+    Run(&'static str, Value),
+    /// A tool that asks for numbers first: its dialog, and what it opens on.
+    Dialog(&'static str, Value),
+    /// The name to edit, and what else the command that takes it is given.
+    Rename(String, Value),
+    /// The settings window of the channel with this id.
+    Window(u32),
+    Delete,
+    /// Selects every clip that plays the same.
+    Alike,
+}
+
+fn item(ui: &mut Ui, id: &str, label: &str, enabled: bool) -> bool {
+    MenuItem::new(craft::keymap::mnemonic::literal(label)).automation_key(format!("{MENU}.{id}")).enabled(enabled).show(ui).ran
+}
+
+/// A row that opens a submenu of its own.
+fn opens(ui: &mut Ui, id: &str, label: &str, enabled: bool, mut body: impl FnMut(&mut Ui)) {
+    Menu::submenu_row_keyed(ui, label.to_owned(), format!("{MENU}.{id}"), enabled, None, |ui, _| body(ui));
+}
+
+/// The rows every clip has: muting, copying, cutting and grouping it.
+fn edit_rows(app: &LoopcraftApp, ui: &mut Ui, project: &Project, c: &Clip, at: &Opened) -> Option<Pick> {
+    let mut picked = None;
     if item(ui, "mute", if c.muted { "Unmute" } else { "Mute" }, true) {
-        action = Some(("playlist.muteClips", json!({"clips": group, "muted": !c.muted, "inSight": true})));
+        picked = Some(Pick::Run("playlist.muteClips", json!({"clips": at.group, "muted": !c.muted, "inSight": true})));
     }
     if item(ui, "duplicate", "Duplicate", true) {
-        action = Some(("playlist.duplicateClips", json!({"clips": group, "inSight": true})));
+        picked = Some(Pick::Run("playlist.duplicateClips", json!({"clips": at.group, "inSight": true})));
     }
-    let cut = [tick, playhead].into_iter().find(|at| *at > c.start && *at < c.end());
-    if item(ui, "slice", if cut == Some(tick) { "Slice here" } else { "Slice at the playhead" }, cut.is_some()) {
-        action = Some(("playlist.sliceClip", json!({"clip": clip, "tick": cut})));
-    }
-    if item(ui, "quantize", "Quantize start times", true) {
-        action = Some((super::QUANTIZE, json!({"clips":group,"zoom":app.playlist.px_per_tick()})));
-    }
+    picked = cut_rows(app, ui, c, at).or(picked);
     if let ClipSource::Pattern { index } = c.source
         && c.audio.frozen == 0
         && project.patterns.len() > 1
     {
         for (id, label, preserve) in [("replace", "Replace with full pattern", false), ("preserve", "Replace pattern and keep trim", true)] {
-            Menu::submenu_row_keyed(ui, label, format!("{MENU}.{id}"), true, None, |ui, _| {
+            opens(ui, id, label, true, |ui| {
                 for (pattern, pat) in project.patterns.iter().enumerate() {
                     if item(ui, &format!("pattern{pattern}"), &pat.name, pattern != index) {
-                        action = Some(("playlist.setClip", json!({"clip":clip,"pattern":pattern,"preserveTrim":preserve})));
+                        picked = Some(Pick::Run("playlist.setClip", json!({"clip": at.clip, "pattern": pattern, "preserveTrim": preserve})));
                     }
                 }
             });
         }
     }
-    if item(ui, "split", "Split selected at the playhead", true) {
-        action = Some(("playlist.split", json!({"clips": group, "tick": playhead, "inSight": true})));
-    }
-    // Copy the pattern, sampler channel or automation curve for this placement alone.
+    // Copy the pattern or automation curve for this placement alone.
     // A frozen track's audio stands for clips and cannot be made unique.
     if item(ui, "unique", "Make unique", c.audio.frozen == 0) {
-        action = Some(("playlist.makeUnique", json!({"clip": clip})));
+        picked = Some(Pick::Run("playlist.makeUnique", json!({"clip": at.clip})));
     }
-    if item(ui, "group", "Group", group.len() > 1) {
-        action = Some(("playlist.group", json!({"clips": group, "inSight": true})));
+    picked = group_rows(ui, c, at).or(picked);
+    if !matches!(c.source, ClipSource::Automation { .. }) {
+        picked = consolidate_row(ui, at).or(picked);
+    }
+    picked
+}
+
+fn cut_rows(app: &LoopcraftApp, ui: &mut Ui, c: &Clip, at: &Opened) -> Option<Pick> {
+    let mut picked = None;
+    let cut = [at.tick, at.playhead].into_iter().find(|tick| *tick > c.start && *tick < c.end());
+    if item(ui, "slice", if cut == Some(at.tick) { "Slice here" } else { "Slice at the playhead" }, cut.is_some()) {
+        picked = Some(Pick::Run("playlist.sliceClip", json!({"clip": at.clip, "tick": cut})));
+    }
+    if item(ui, "quantize", "Quantize start times", true) {
+        picked = Some(Pick::Run(super::QUANTIZE, json!({"clips": at.group, "zoom": app.playlist.px_per_tick()})));
+    }
+    if item(ui, "split", "Split selected at the playhead", true) {
+        picked = Some(Pick::Run("playlist.split", json!({"clips": at.group, "tick": at.playhead, "inSight": true})));
+    }
+    picked
+}
+
+fn group_rows(ui: &mut Ui, c: &Clip, at: &Opened) -> Option<Pick> {
+    let mut picked = None;
+    if item(ui, "group", "Group", at.group.len() > 1) {
+        picked = Some(Pick::Run("playlist.group", json!({"clips": at.group, "inSight": true})));
     }
     if item(ui, "ungroup", "Ungroup", c.group != 0) {
-        action = Some(("playlist.ungroup", json!({"clips": [clip], "inSight": true})));
+        picked = Some(Pick::Run("playlist.ungroup", json!({"clips": [at.clip], "inSight": true})));
     }
-    if !matches!(c.source, ClipSource::Automation { .. }) && item(ui, "consolidate", "Consolidate selected clips to audio…", true) {
-        dialog = Some(("consolidate", json!({"clips": group, "effects": true})));
-    }
-    if let ClipSource::Audio { channel } = c.source {
-        Divider::horizontal().show(ui);
-        let audio = c.audio;
-        // The takes of one loop recording lie over each other in one group, all muted but one.
-        let lies_over = |other: &Clip| other.group == c.group && other.track == c.track && other.start < c.end() && c.start < other.end();
-        if c.group != 0 && project.clips.iter().filter(|other| lies_over(other)).count() > 1 {
-            for (id, label, enabled, step) in
-                [("useTake", "Use this take", c.muted, 0), ("nextTake", "Use next take", true, 1), ("previousTake", "Use previous take", true, -1)]
-            {
-                if item(ui, id, label, enabled) {
-                    action = Some(("playlist.useTake", json!({"clip": clip, "step": step})));
-                }
-            }
-            if item(ui, "deleteOtherTakes", "Delete other takes", true) {
-                action = Some(("playlist.deleteOtherTakes", json!({"clip": clip})));
-            }
-            Divider::horizontal().show(ui);
-        }
-        if item(ui, "edit", "Edit sample…", true) {
-            action = Some(("audio.edit", json!({"channel": project.channels.iter().position(|ch| ch.id == channel)})));
-        }
-        if item(ui, "reverse", if audio.reversed { "Play forwards" } else { "Reverse" }, true) {
-            action = Some(("playlist.clipProps", json!({"clip": clip, "reversed": !audio.reversed})));
-        }
-        Menu::submenu_row_keyed(ui, "Gain".to_owned(), format!("{MENU}.gain"), true, None, |ui, _| {
-            for db in CLIP_GAINS {
-                if item(ui, &format!("gain{db}"), &format!("{db:+} dB"), audio.gain != db) {
-                    action = Some(("playlist.clipProps", json!({"clip": clip, "gain": db})));
-                }
-            }
-        });
-        if item(ui, "removeFades", "Remove fades", audio.fade_in > 0 || audio.fade_out > 0) {
-            action = Some(("playlist.clipProps", json!({"clip": clip, "fade_in": 0, "fade_out": 0})));
-        }
-        Menu::submenu_row_keyed(ui, "Fade curve".to_owned(), format!("{MENU}.fadeCurve"), true, None, |ui, _| {
-            for (shape, label) in FadeCurve::ALL.into_iter().zip(["Straight", "Equal power", "S-curve"]) {
-                if item(ui, &format!("curve{shape:?}"), label, (audio.curve_in, audio.curve_out) != (shape, shape)) {
-                    action = Some(("playlist.clipProps", json!({"clip": clip, "curve_in": shape, "curve_out": shape})));
-                }
-            }
-        });
-        if item(ui, "crossfade", "Crossfade", true) {
-            action = Some(("playlist.crossfade", super::crossing(&group)));
-        }
-        Divider::horizontal().show(ui);
-        if item(ui, "pitch", "Pitch and stretch…", true) {
-            dialog = Some((
-                "clipPitch",
-                json!({"clip": clip, "transpose": audio.transpose, "fine": audio.fine, "stretch": audio.stretch, "keep_length": audio.keep_length}),
-            ));
-        }
-        if item(ui, "fitBars", "Fit to bars…", true) {
-            let bar = project.bars().at(c.start).len.max(1);
-            dialog = Some(("fitBars", json!({"clip": clip, "bars": (c.len as f32 / bar as f32).round().max(1.0)})));
-        }
-        if item(ui, "resetStretch", "Reset stretch", audio.stretched()) {
-            action = Some(("playlist.clipProps", json!({"clip": clip, "reset_stretch": true})));
-        }
-        if MenuItem::new("Stretch mode: Resample (change pitch)").check(audio.resample).automation_key(format!("{MENU}.resample")).show(ui).ran {
-            action = Some(("playlist.clipProps", json!({"clip": clip, "resample": !audio.resample})));
-        }
-        if item(ui, "chop", "Chop at transients…", !audio.reversed) {
-            dialog = Some(("chopClip", json!({"clip": clip})));
-        }
-        if item(ui, "stripSilence", "Strip silence…", !audio.reversed) {
-            dialog = Some(("stripSilence", json!({"clip": clip})));
-        }
-    }
-    if let ClipSource::Automation { index } = c.source {
-        Divider::horizontal().show(ui);
-        if item(ui, "mergeAutomation", "Merge selected clips", group.len() > 1) {
-            action = Some(("playlist.mergeAutomation", json!({"clips":group,"inSight":true})));
-        }
-        if item(ui, "editCurve", "Edit curve…", true) {
-            action = Some(("automation.edit", json!({"automation": index})));
-        }
-        if item(ui, "properties", "Properties and LFO…", true) {
-            action = Some(("automation.props", json!({"automation": index})));
-        }
-    }
+    picked
+}
+
+fn consolidate_row(ui: &mut Ui, at: &Opened) -> Option<Pick> {
+    item(ui, "consolidate", "Consolidate selected clips to audio…", true).then(|| Pick::Dialog("consolidate", json!({"clips": at.group, "effects": true})))
+}
+
+fn automation_rows(ui: &mut Ui, index: usize, at: &Opened) -> Option<Pick> {
+    let mut picked = None;
     Divider::horizontal().show(ui);
+    if item(ui, "mergeAutomation", "Merge selected clips", at.group.len() > 1) {
+        picked = Some(Pick::Run("playlist.mergeAutomation", json!({"clips": at.group, "inSight": true})));
+    }
+    if item(ui, "editCurve", "Edit curve…", true) {
+        picked = Some(Pick::Run("automation.edit", json!({"automation": index})));
+    }
+    if item(ui, "properties", "Properties and LFO…", true) {
+        picked = Some(Pick::Run("automation.props", json!({"automation": index})));
+    }
+    picked
+}
+
+fn select_rows(ui: &mut Ui) -> Option<Pick> {
+    let mut picked = None;
     for (id, label, command) in
         [("selectStacked", "Select stacked clips", "playlist.selectStacked"), ("selectOverlapping", "Select overlapping clips", "playlist.selectOverlapping")]
     {
         if item(ui, id, label, true) {
-            action = Some((command, json!({})));
+            picked = Some(Pick::Run(command, json!({})));
         }
     }
-    if item(ui, "selectSource", "Select all of this source", true) {
-        alike = true;
+    picked
+}
+
+fn select_source(ui: &mut Ui, label: &str) -> Option<Pick> {
+    item(ui, "selectSource", label, true).then_some(Pick::Alike)
+}
+
+/// The menu of an audio clip, in the sections FL Studio's has: the clip, its region, its sample,
+/// automation and fades. What every other clip's menu has besides stands under "More".
+fn audio_rows(app: &LoopcraftApp, ui: &mut Ui, project: &Project, c: &Clip, id: u32, at: &Opened) -> Option<Pick> {
+    let mut picked = None;
+    let (clip, audio) = (at.clip, c.audio);
+    let channel = project.channels.iter().position(|ch| ch.id == id);
+    let ch = channel.and_then(|i| project.channels.get(i));
+    let props = |mut change: Value| {
+        change["clip"] = json!(clip);
+        Pick::Run("playlist.clipProps", change)
+    };
+    let thawed = audio.frozen == 0;
+
+    MenuItem::heading("Audio clip").show(ui);
+    if item(ui, "preview", "Preview", true) {
+        picked = Some(Pick::Run("playlist.previewClip", json!({"clip": clip})));
     }
-    if let Some((command, params)) = action
-        && app.clip_command(command, params).is_some()
-        && matches!(command, "playlist.selectStacked" | "playlist.selectOverlapping")
+    if MenuItem::new("Muted").check(c.muted).automation_key(format!("{MENU}.mute")).show(ui).ran {
+        picked = Some(Pick::Run("playlist.muteClips", json!({"clips": at.group, "muted": !c.muted, "inSight": true})));
+    }
+    if item(ui, "duplicate", "Duplicate", true) {
+        picked = Some(Pick::Run("playlist.duplicateClips", json!({"clips": at.group, "inSight": true})));
+    }
+    if let Some(ch) = ch {
+        if item(ui, "rename", "Rename…", true) {
+            picked = Some(Pick::Rename(ch.name.clone(), json!({"channel": channel})));
+        }
+        if let Some(color) = crate::widgets::color_menu(ui, MENU, ch.color) {
+            picked = Some(Pick::Run("channel.set", json!({"channel": channel, "color": color})));
+        }
+    }
+    opens(ui, "source", "Select source channel", thawed, |ui| {
+        let plays = |ch: &loopcraft_project::Channel| ch.plugin.kind == loopcraft_project::PluginKind::Sampler && !ch.plugin.sample.is_empty();
+        for (i, ch) in project.channels.iter().enumerate().filter(|(_, ch)| plays(ch)) {
+            let row = MenuItem::new(craft::keymap::mnemonic::literal(&ch.name)).radio_mark(ch.id == id);
+            if row.automation_key(format!("{MENU}.source{i}")).show(ui).ran && ch.id != id {
+                picked = Some(Pick::Run("playlist.setClip", json!({"clip": clip, "channel": i})));
+            }
+        }
+    });
+    if item(ui, "settings", "Channel settings", ch.is_some()) {
+        picked = Some(Pick::Window(id));
+    }
+    if item(ui, "unique", "Make unique", thawed) {
+        picked = Some(Pick::Run("playlist.makeUnique", json!({"clip": clip})));
+    }
+    picked = select_source(ui, "Select all similar clips").or(picked);
+    if item(ui, "delete", "Delete", true) {
+        picked = Some(Pick::Delete);
+    }
+    picked = take_rows(app, ui, project, c, at).or(picked);
+
+    MenuItem::heading("Region").show(ui);
+    let regions = app.session.clip_markers(c).len() + 1;
+    opens(ui, "region", "Select region", true, |ui| {
+        let whole = c.offset == 0;
+        if MenuItem::new("Full").radio_mark(whole && regions == 1).automation_key(format!("{MENU}.region0")).show(ui).ran {
+            picked = Some(Pick::Run("playlist.selectRegion", json!({"clip": clip, "region": 0})));
+        }
+        for n in (1..=regions).filter(|_| regions > 1) {
+            if item(ui, &format!("region{n}"), &format!("Region {n}"), true) {
+                picked = Some(Pick::Run("playlist.selectRegion", json!({"clip": clip, "region": n})));
+            }
+        }
+    });
+    opens(ui, "chopBy", "Chop", !audio.reversed, |ui| picked = chop_rows(ui, clip, regions > 1).or(picked.take()));
+
+    MenuItem::heading("Sample").show(ui);
+    if item(ui, "uniqueSample", "Make unique as sample", thawed) {
+        picked = Some(Pick::Run("playlist.uniqueSample", json!({"clip": clip})));
+    }
+    if item(ui, "edit", "Edit sample…", true) {
+        picked = Some(Pick::Run("audio.edit", json!({"channel": channel})));
+    }
+    let corrector = loopcraft_engine::hosting::offered().into_iter().find(|(_, f)| !f.instrument && f.name.to_lowercase().contains("taller tune"));
+    if item(ui, "pitchCorrect", "Pitch-correct sample", thawed && corrector.is_some())
+        && let Some((n, _)) = corrector
     {
-        // Subsequent editing keys operate on the new selection even when the pointer
-        // has already moved away from the menu.
-        app.playlist.focus_selection = true;
+        picked = Some(Pick::Run("playlist.pitchCorrect", json!({"clip": clip, "plugin": n})));
     }
-    if let Some((tool, given)) = dialog {
-        crate::pianotools::open(app, tool, &given);
+    if item(ui, "pitch", "Pitch and stretch…", true) {
+        let given = json!({"clip": clip, "transpose": audio.transpose, "fine": audio.fine, "stretch": audio.stretch, "keep_length": audio.keep_length});
+        picked = Some(Pick::Dialog("clipPitch", given));
     }
-    if alike {
-        let alike = |other: &Clip| other.source == c.source && super::tracks::in_sight(project, other.track);
-        app.playlist.selected = project.clips.iter().enumerate().filter(|(_, other)| alike(other)).map(|(i, _)| i).collect();
+    opens(ui, "tempo", "Detect tempo", true, |ui| picked = tempo_rows(ui, project, c, clip).or(picked.take()));
+    if item(ui, "fitTempo", "Fit to tempo", true) {
+        picked = Some(Pick::Run("playlist.fitTempo", json!({"clip": clip})));
     }
+    opens(ui, "stretching", "Stretching", true, |ui| {
+        if item(ui, "fitBars", "Fit to bars…", true) {
+            let bar = project.bars().at(c.start).len.max(1);
+            picked = Some(Pick::Dialog("fitBars", json!({"clip": clip, "bars": (c.len as f32 / bar as f32).round().max(1.0)})));
+        }
+        if item(ui, "resetStretch", "Reset stretch", audio.stretched()) {
+            picked = Some(props(json!({"reset_stretch": true})));
+        }
+        if MenuItem::new("Stretch mode: Resample (change pitch)").check(audio.resample).automation_key(format!("{MENU}.resample")).show(ui).ran {
+            picked = Some(props(json!({"resample": !audio.resample})));
+        }
+    });
+    if item(ui, "reverse", if audio.reversed { "Play forwards" } else { "Reverse" }, true) {
+        picked = Some(props(json!({"reversed": !audio.reversed})));
+    }
+
+    MenuItem::heading("Automation").show(ui);
+    opens(ui, "automate", "Automate", ch.is_some(), |ui| {
+        for (key, label, kind) in [("automatePan", "Panning", "channel-pan"), ("automateVolume", "Volume", "channel-volume")] {
+            if item(ui, key, label, true) {
+                picked = Some(Pick::Run("automation.add", json!({"target": {"type": kind, "channel": id}, "place": true})));
+            }
+        }
+    });
+    opens(ui, "gain", "Gain", true, |ui| {
+        for db in CLIP_GAINS {
+            if item(ui, &format!("gain{db}"), &format!("{db:+} dB"), audio.gain != db) {
+                picked = Some(props(json!({"gain": db})));
+            }
+        }
+    });
+    if item(ui, "crossfade", "Crossfade", true) {
+        picked = Some(Pick::Run("playlist.crossfade", super::crossing(&at.group)));
+    }
+
+    MenuItem::heading("Fades").show(ui);
+    if item(ui, "removeFades", "Reset fades", audio.fade_in > 0 || audio.fade_out > 0) {
+        picked = Some(props(json!({"fade_in": 0, "fade_out": 0})));
+    }
+    let shapes = || FadeCurve::ALL.into_iter().zip(["Straight", "Equal power", "S-curve"]);
+    // A shape picked for a fade there is none of yet makes one, an eighth of the clip long.
+    let least = (c.len / 8).clamp(1, PPQ);
+    for (id, label, fade, curve, length, set) in [
+        ("fadeIn", "Fade in curve", "fade_in", "curve_in", audio.fade_in, audio.curve_in),
+        ("fadeOut", "Fade out curve", "fade_out", "curve_out", audio.fade_out, audio.curve_out),
+    ] {
+        opens(ui, id, label, true, |ui| {
+            if item(ui, &format!("{id}.reset"), "Reset", length > 0) {
+                picked = Some(props(json!({fade: 0})));
+            }
+            if item(ui, &format!("{id}.cross"), "Create crossfade", true) {
+                picked = Some(Pick::Run("playlist.crossfade", super::crossing(&at.group)));
+            }
+            Divider::horizontal().show(ui);
+            for (shape, label) in shapes() {
+                let row = MenuItem::new(label).radio_mark(length > 0 && set == shape).automation_key(format!("{MENU}.{id}.{shape:?}"));
+                if row.show(ui).ran {
+                    picked = Some(props(json!({curve: shape, fade: if length > 0 { length } else { least }})));
+                }
+            }
+        });
+    }
+    opens(ui, "fadeCurve", "Fade curve (both)", true, |ui| {
+        for (shape, label) in shapes() {
+            if item(ui, &format!("curve{shape:?}"), label, (audio.curve_in, audio.curve_out) != (shape, shape)) {
+                picked = Some(props(json!({"curve_in": shape, "curve_out": shape})));
+            }
+        }
+    });
+    Divider::horizontal().show(ui);
+    opens(ui, "more", "More", true, |ui| {
+        let rows = [cut_rows(app, ui, c, at), group_rows(ui, c, at), consolidate_row(ui, at), select_rows(ui)];
+        picked = rows.into_iter().flatten().next().or(picked.take());
+    });
+    picked
+}
+
+/// The rows of a clip of a loop recording: its takes lie over each other in one group, all muted but one.
+fn take_rows(app: &LoopcraftApp, ui: &mut Ui, project: &Project, c: &Clip, at: &Opened) -> Option<Pick> {
+    let mut picked = None;
+    let lies_over = |other: &Clip| other.group == c.group && other.track == c.track && other.start < c.end() && c.start < other.end();
+    if c.group == 0 || project.clips.iter().filter(|other| lies_over(other)).count() <= 1 {
+        return None;
+    }
+    Divider::horizontal().show(ui);
+    let stack = loopcraft_engine::takes::stack_of(project, at.clip);
+    if stack.is_some() {
+        let open = app.session.view.arrange.takes == Some(c.track);
+        if item(ui, "showTakes", if open { "Hide takes" } else { "Show takes" }, true) {
+            picked = Some(Pick::Run("playlist.showTakes", json!({"track": c.track, "on": !open})));
+        }
+    }
+    let whole = c.muted || stack.is_some_and(|stack| stack.comped);
+    for (id, label, enabled, step) in [("useTake", "Use this take", whole, 0), ("nextTake", "Use next take", true, 1), ("previousTake", "Use previous take", true, -1)] {
+        if item(ui, id, label, enabled) {
+            picked = Some(Pick::Run("playlist.useTake", json!({"clip": at.clip, "step": step})));
+        }
+    }
+    if item(ui, "deleteOtherTakes", "Delete other takes", true) {
+        picked = Some(Pick::Run("playlist.deleteOtherTakes", json!({"clip": at.clip})));
+    }
+    picked
+}
+
+/// The Chop submenu: at the sample's regions, at its hits, by time, or its start repeated.
+fn chop_rows(ui: &mut Ui, clip: usize, regions: bool) -> Option<Pick> {
+    let mut picked = None;
+    if item(ui, "chopRegions", "Chop into regions", regions) {
+        picked = Some(Pick::Run("playlist.chopEvery", json!({"clip": clip, "regions": true})));
+    }
+    Divider::horizontal().show(ui);
+    for (id, label, sensitivity) in [("chopDull", "Dull auto-slicing", 0.25), ("chopMedium", "Medium auto-slicing", 0.5), ("chopSharp", "Sharp auto-slicing", 0.8)] {
+        if item(ui, id, label, true) {
+            picked = Some(Pick::Run("playlist.chop", json!({"clip": clip, "sensitivity": sensitivity})));
+        }
+    }
+    if item(ui, "chop", "Chop at transients…", true) {
+        picked = Some(Pick::Dialog("chopClip", json!({"clip": clip})));
+    }
+    if item(ui, "stripSilence", "Strip silence…", true) {
+        picked = Some(Pick::Dialog("stripSilence", json!({"clip": clip})));
+    }
+    Divider::horizontal().show(ui);
+    opens(ui, "chopTime", "Time based", true, |ui| {
+        if item(ui, "chopBars", "Bars", true) {
+            picked = Some(Pick::Run("playlist.chopEvery", json!({"clip": clip, "bars": 1})));
+        }
+        for (part, label) in [(1, "Beats"), (2, "Half beats"), (4, "Quarter beats"), (8, "8th beats"), (16, "16th beats"), (32, "32nd beats")] {
+            if item(ui, &format!("chopBeats{part}"), label, true) {
+                picked = Some(Pick::Run("playlist.chopEvery", json!({"clip": clip, "beats": 1.0 / f64::from(part)})));
+            }
+        }
+    });
+    opens(ui, "chopRepeat", "Repeating", true, |ui| {
+        for parts in [16, 12, 8, 6, 4, 3, 2] {
+            if item(ui, &format!("repeat{parts}"), &format!("1/{parts} loop"), true) {
+                picked = Some(Pick::Run("playlist.repeatStart", json!({"clip": clip, "parts": parts})));
+            }
+        }
+    });
+    picked
+}
+
+/// The Detect tempo submenu: in which range the sample's tempo lies, or the tempo itself. The clip
+/// is stretched so that it plays at the song's.
+fn tempo_rows(ui: &mut Ui, project: &Project, c: &Clip, clip: usize) -> Option<Pick> {
+    let mut picked = None;
+    for low in [50, 75, 100, 150] {
+        if item(ui, &format!("tempo{low}"), &format!("{low} to {} BPM", low * 2), true) {
+            picked = Some(Pick::Run("playlist.fitTempo", json!({"clip": clip, "from": low})));
+        }
+    }
+    Divider::horizontal().show(ui);
+    if item(ui, "tempoBpm", "Type in (BPM)…", true) {
+        picked = Some(Pick::Dialog("tempoBpm", json!({"clip": clip, "bpm": f64::from(project.tempo) * f64::from(c.audio.stretch)})));
+    }
+    if item(ui, "tempoBeats", "Type in (beats)…", true) {
+        picked = Some(Pick::Dialog("tempoBeats", json!({"clip": clip, "beats": (c.len as f32 / PPQ as f32).round().max(1.0)})));
+    }
+    if item(ui, "tempoProject", &format!("{} (project)", project.tempo), true) {
+        picked = Some(Pick::Run("playlist.fitTempo", json!({"clip": clip, "bpm": project.tempo})));
+    }
+    if item(ui, "tempoNone", "No tempo", true) {
+        picked = Some(Pick::Run("playlist.fitTempo", json!({"clip": clip, "reset": true})));
+    }
+    picked
 }
 
 /// The gain handle's 0 to 1 position for a gain in decibels: 0 dB and louder at the top, the
@@ -947,6 +1225,24 @@ fn sample_range(project: &Project, clip: &Clip, buf: &AudioBuffer) -> TimeRange 
     TimeRange::from_bounds(grid::tick(start), grid::tick(start + ticks))
 }
 
+/// What an audio clip plays, as a row of peaks at the zoom it is drawn at.
+pub(super) struct Wave {
+    pub peaks: Arc<Vec<(f32, f32)>>,
+    /// How wide the whole sample is, and how far before the clip's start it begins (points).
+    pub width: f32,
+    pub lead: f32,
+}
+
+impl Wave {
+    pub(super) fn of(session: &loopcraft_engine::Session, project: &Project, clip: &Clip, ctx: &egui::Context, ppt: f32) -> Option<Self> {
+        let ClipSource::Audio { channel } = clip.source else { return None };
+        let sample = Sample::of(session, project, channel)?;
+        let ticks = sample_ticks(project, clip, &sample.buffer);
+        let width = (ticks * ppt).max(1.0);
+        Some(Wave { peaks: sample.peaks(ctx, project, width)?, width, lead: lead(clip, ticks) * ppt })
+    }
+}
+
 /// The line a fade's level follows: from nothing at the clip's `corner` (at `floor`) to full
 /// level `reach` points into the clip (at `top`), shaped as the fade is.
 fn fade_line(corner: f32, reach: f32, top: f32, floor: f32, shape: FadeCurve) -> Vec<Pos2> {
@@ -964,7 +1260,7 @@ fn playlist_curves_sample_only_requested_placements_and_follow_their_trim() {
         |start| Clip { track: 0, start, len: 96, offset: 12, source: ClipSource::Automation { index: 0 }, muted: false, group: 0, audio: Default::default() };
     let curve = AutomationClip { points: vec![AutoPoint::at(0, 0.2), AutoPoint::at(120, 0.8)], ..AutomationClip::default() };
     let project = Project { clips: vec![placement(960), placement(24)], automation: vec![curve], ..Project::default() };
-    let lane = lane_data(&session, &project, session.revision, 0, &[0, 1]);
+    let lane = lane_data(&session, &project, session.revision, 0, &[0, 1], &[]);
     let sampled = || lane.lines.iter().filter(|curve| curve.line.get().is_some()).count();
     assert!(lane.hint_of(ClipId(0)).is_some());
     assert_eq!(sampled(), 0);

@@ -1,5 +1,5 @@
-//! Crash containment: every call into a plugin's code goes through [`call`]. On Windows MSVC
-//! builds a fault inside it (an access violation, an exception the plugin raised and did not
+//! Crash containment: every call into a plugin's code goes through [`call`]. On Windows
+//! a fault inside it (an access violation, an exception the plugin raised and did not
 //! handle) comes back as `Err(code)`, and the copy it happened in is stopped: it plays silence
 //! (an instrument) or passes its sound through (an effect) from then on, and is never called again.
 //!
@@ -38,6 +38,25 @@ pub fn call<R, F: FnOnce() -> R>(f: F) -> Result<R, u32> {
     }
     #[cfg(not(guarded))]
     Ok(f())
+}
+
+static STOPPED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Notes that the plugin `name` crashed, for the log and for the interface to say
+/// ([`crate::take_stopped`]); the error its callers get.
+pub fn stopped(name: &str, code: u32) -> String {
+    let what = format!("{name} was stopped after {}", describe(code));
+    log::error!("{what}");
+    if let Ok(mut stopped) = STOPPED.lock() {
+        stopped.push(name.to_string());
+    }
+    crate::wake();
+    what
+}
+
+/// The plugins that crashed since last asked, by name.
+pub fn take_stopped() -> Vec<String> {
+    STOPPED.lock().map(|mut stopped| std::mem::take(&mut *stopped)).unwrap_or_default()
 }
 
 /// What a crash code means, for the message that says a plugin was stopped.

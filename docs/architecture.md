@@ -137,13 +137,21 @@ automation is (below). So its target moves one block after the sound that moved 
 order the two tracks render in.
 
 The callback and the interface share the renderer behind one lock, and `crates/audio/src/realtime.rs`
-keeps that from being heard. The callback never waits: when the renderer is held it plays a fade to
-silence and counts the block. So nothing slow happens under the lock: a project or sample-rate change
+keeps that from being heard. The callback waits only for the part of a block that rendering it
+leaves over: when the renderer is held past that it plays a fade to silence and counts the block. So nothing slow happens under the lock: a project or sample-rate change
 is staged first (`Renderer::basis`, `Basis::stage`, `Renderer::install`: effect chains, scratch
 buffers and the copy automation writes to are made outside, swapped inside, freed outside), and the
 interface reads transport, meters and scope with one `Renderer::snapshot` a frame. A warm renderer
 allocates nothing per block; what still allocates on the render path is counted, and the performance
 monitor shows both counts.
+
+What takes long in a block is shared out among processor cores (`crates/audio/src/crew.rs`): the
+voices of each mixer track, the installed instruments, and the mixer tracks that are ready at the same time, each with its own
+buffers and effect chain. What they make is put together afterwards in the one order it always was, so a
+block is the same to the bit however many cores made it. The threads are the desktop app's
+(`crates/plugins/src/crew.rs`); an offline render and the web have none and do the same work in turn.
+Two switches on Settings > Audio turn either part off, and "Allow threaded processing" in the menu of an
+installed plugin's window keeps that one to the audio thread.
 
 Automation is read once where a block starts: every automation clip playing there gives its value
 (`AutomationClip::value_at`: the drawn curve, shaped stretch by stretch, with the clip's LFO on it; a
@@ -154,6 +162,11 @@ there, in `Project::automation_scale` (how 0..1 maps onto it) and in `Live::rest
 a channel by its id and a mixer track, an effect slot or a send by its place (a send by the two
 tracks it joins): what moves or removes one of those renumbers every target through
 `routing::retarget`, which automation clips, controller links and Peak Controller links all pass.
+
+An installed plugin may change how late it is while it plays. `Plugin::late` hands out the count it keeps
+up to date; once it is not what the delays were planned with, `Hosts::fits` says so and the worker plans
+them again around the same copies. A VST3 plugin that asks to be restarted (`restartComponent`) is seen to
+on the main thread, at most every 300 ms. A render into a file tells each copy so (`Plugin::for_file`).
 
 ### What a block costs
 

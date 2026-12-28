@@ -4,11 +4,13 @@
 use std::cell::Cell;
 use std::ffi::{c_char, c_void};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::time::Instant;
 
 use loopcraft_audio::hosted::{Change, Note, Param, Plugin as Played, Saver, Touch, Transport};
 
+use crate::key::Key;
 use crate::{guard, main_thread};
 
 const MAGIC: i32 = 0x5673_7450; // "VstP"
@@ -131,6 +133,8 @@ struct HostData {
     shell_id: i32,
     /// The size its editor asked for.
     resize: Mutex<Option<(u32, u32)>>,
+    /// It is played into a file, not to be heard.
+    for_file: AtomicBool,
 }
 
 thread_local! {
@@ -157,7 +161,20 @@ unsafe extern "C" fn host(effect: *mut AEffect, opcode: i32, index: i32, value: 
     match opcode {
         1 => 2400, // version
         2 => data.map_or_else(|| MAKING.with(Cell::get), |d| d.shell_id) as isize,
+        // A knob of its editor moved, or its program changed (what it says of the changes the
+        // render hands it is no edit).
+        0 | 42 => {
+            if !AUDIO.with(Cell::get) {
+                crate::edited();
+            }
+            1
+        }
         6 => 1, // wants MIDI
+        // What it delays its sound by changed: read on the main thread.
+        13 => {
+            crate::wake();
+            1
+        }
         7 => data.map_or(0, |d| d.time.get() as isize),
         15 => {
             let Some(d) = data else { return 0 };
@@ -173,7 +190,7 @@ unsafe extern "C" fn host(effect: *mut AEffect, opcode: i32, index: i32, value: 
         17 => data.map_or(512, |d| d.block as isize),
         23 => {
             if AUDIO.with(Cell::get) {
-                2
+                if data.is_some_and(|d| d.for_file.load(Ordering::Acquire)) { 4 } else { 2 }
             } else {
                 1
             }
@@ -199,6 +216,11 @@ unsafe extern "C" fn host(effect: *mut AEffect, opcode: i32, index: i32, value: 
             isize::from(yes.contains(&can))
         }
         38 => 1, // English
+        44 => {
+            // A knob of its editor was let go.
+            crate::edited();
+            1
+        }
         _ => 0,
     }
 }
@@ -271,7 +293,7 @@ impl Library {
 }
 
 fn host_data(rate: f32, block: usize, shell_id: i32) -> Box<HostData> {
-    Box::new(HostData { time: std::cell::UnsafeCell::new(TimeInfo::default()), rate, block, shell_id, resize: Mutex::new(None) })
+    Box::new(HostData { time: std::cell::UnsafeCell::new(TimeInfo::default()), rate, block, shell_id, resize: Mutex::new(None), for_file: AtomicBool::new(false) })
 }
 
 /// A plugin a file offers.
@@ -367,6 +389,8 @@ pub struct Instance {
     crashed: AtomicU32,
     editor: Mutex<Option<crate::editor::Window>>,
     params: Vec<Param>,
+    /// The frames it delays its sound by, as it last said.
+    late: Arc<AtomicU32>,
 }
 
 // SAFETY: VST2 has a copy called from the interface's thread and the audio thread, which is what
@@ -396,7 +420,7 @@ impl Instance {
         let effect = lib.make(&data)?;
         let name = path.file_stem().map_or_else(String::new, |s| s.to_string_lossy().into_owned());
         let mut made =
-            Instance { effect, data, name, crashed: AtomicU32::new(0), editor: Mutex::new(None), params: Vec::new() };
+            Instance { effect, data, name, crashed: AtomicU32::new(0), editor: Mutex::new(None), params: Vec::new(), late: Arc::default() };
         let block = isize::try_from(max_block).unwrap_or(4096);
         made.call(|e| {
             dispatch(e, OPEN, 0, 0, std::ptr::null_mut(), 0.0);
@@ -434,7 +458,14 @@ impl Instance {
         made.call(|e| {
             dispatch(e, MAINS_CHANGED, 0, 1, std::ptr::null_mut(), 0.0);
         })?;
+        made.late.store(made.delay(), Ordering::Release);
         Ok(made)
+    }
+
+    /// The frames it says it delays its sound by.
+    fn delay(&self) -> u32 {
+        // SAFETY: the live copy; a plain field.
+        u32::try_from(unsafe { (*self.effect).initial_delay }).unwrap_or(0)
     }
 
     fn call<R>(&self, f: impl FnOnce(*mut AEffect) -> R) -> Result<R, String> {
@@ -444,8 +475,7 @@ impl Instance {
         let effect = self.effect;
         guard::call(|| f(effect)).map_err(|code| {
             self.crashed.store(code, Ordering::Release);
-            log::error!("{} was stopped after {}", self.name, guard::describe(code));
-            format!("{} was stopped after {}", self.name, guard::describe(code))
+            guard::stopped(&self.name, code)
         })
     }
 
@@ -572,6 +602,10 @@ impl Instance {
 
     /// When its editor wants to be idled again; `None` while it shows none. Main thread.
     pub(crate) fn idle(&self) -> Option<std::time::Instant> {
+        let delay = self.delay();
+        if self.late.swap(delay, Ordering::AcqRel) != delay {
+            crate::late();
+        }
         let resize = self.data.resize.lock().unwrap_or_else(PoisonError::into_inner).take();
         let closed = {
             let mut editor = self.editor.lock().unwrap_or_else(PoisonError::into_inner);
@@ -610,6 +644,8 @@ impl Drop for Instance {
 /// A copy of a VST2 plugin as the render plays it.
 struct Vst2 {
     instance: Option<Arc<Instance>>,
+    /// When it was made: it is given time to settle before it is taken down.
+    made: Instant,
     handle: u64,
     instrument: bool,
     processing: bool,
@@ -618,7 +654,9 @@ struct Vst2 {
     midi: Vec<MidiEvent>,
     events: Box<Events>,
     pending: Vec<Change>,
+    /// The two sides it works on; an effect's inputs past them are its sidechain.
     input: Vec<Vec<f32>>,
+    key: Key,
     output: Vec<Vec<f32>>,
     in_ptrs: Vec<*mut f32>,
     out_ptrs: Vec<*mut f32>,
@@ -641,9 +679,11 @@ pub fn load(path: &Path, id: &str, state: &[u8], rate: f32, max_block: usize) ->
         let handle = NEXT.fetch_add(1, Ordering::Relaxed);
         let instance = Arc::new(instance);
         INSTANCES.lock().unwrap_or_else(PoisonError::into_inner).push((handle, Arc::downgrade(&instance)));
-        let (input, output) = (room(ins), room(outs));
+        let (input, output) = (room(ins.min(2)), room(outs));
+        let key = Key::new(ins.clamp(2, 64) as usize - 2, max_block);
         Ok(Box::new(Vst2 {
             instance: Some(instance),
+            made: Instant::now(),
             handle,
             instrument,
             processing: false,
@@ -651,9 +691,10 @@ pub fn load(path: &Path, id: &str, state: &[u8], rate: f32, max_block: usize) ->
             midi: Vec::with_capacity(MOST_EVENTS),
             events: Box::new(Events { count: 0, reserved: 0, events: [std::ptr::null_mut(); MOST_EVENTS] }),
             pending: Vec::with_capacity(512),
-            in_ptrs: Vec::with_capacity(input.len()),
+            in_ptrs: Vec::with_capacity(input.len() + key.channels()),
             out_ptrs: Vec::with_capacity(output.len()),
             input,
+            key,
             output,
             block: max_block,
         }) as Box<dyn Played>)
@@ -756,6 +797,7 @@ impl Played for Vst2 {
         }
         self.in_ptrs.clear();
         self.in_ptrs.extend(self.input.iter_mut().map(|s| s.as_mut_ptr()));
+        self.in_ptrs.extend(self.key.ready().iter().copied());
         self.out_ptrs.clear();
         for side in &mut self.output {
             side.fill(0.0);
@@ -811,8 +853,16 @@ impl Played for Vst2 {
     }
 
     fn latency(&self) -> usize {
-        // SAFETY: the live copy; a plain field.
-        self.instance.as_ref().map_or(0, |i| usize::try_from(unsafe { (*i.effect).initial_delay }).unwrap_or(0))
+        self.instance.as_ref().map_or(0, |i| i.late.load(Ordering::Acquire) as usize)
+    }
+
+    fn late(&self) -> Option<Arc<AtomicU32>> {
+        self.instance.as_ref().map(|i| i.late.clone())
+    }
+
+    fn for_file(&self) -> Option<Box<dyn FnOnce() + Send>> {
+        let instance = self.instance.clone()?;
+        Some(Box::new(move || instance.data.for_file.store(true, Ordering::Release)))
     }
 
     fn save(&mut self) -> Option<Vec<u8>> {
@@ -826,6 +876,14 @@ impl Played for Vst2 {
 
     fn handle(&self) -> u64 {
         self.handle
+    }
+
+    fn takes_key(&self) -> bool {
+        !self.instrument && self.key.channels() > 0
+    }
+
+    fn key(&mut self, l: &[f32], r: &[f32]) {
+        self.key.hand(l, r);
     }
 
     fn params(&self) -> Vec<Param> {
@@ -842,7 +900,7 @@ impl Played for Vst2 {
 impl Drop for Vst2 {
     fn drop(&mut self) {
         if let Some(instance) = self.instance.take() {
-            main_thread::post(move || drop(instance));
+            main_thread::retire(self.made, instance, |instance| instance.close_editor());
         }
     }
 }

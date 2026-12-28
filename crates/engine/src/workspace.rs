@@ -538,6 +538,8 @@ fn regroup(s: &mut Session, p: &Value, group: bool) -> Result<Value> {
     for i in &list {
         if let Some(clip) = clips.get_mut(*i) {
             clip.group = id;
+            // Takes kept aside behind a clip come into the lane, muted, when nothing holds them to it any more.
+            clip.audio.take &= group;
         }
     }
     Ok(json!({"group": id, "clips": list}))

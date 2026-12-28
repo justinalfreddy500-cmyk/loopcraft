@@ -73,19 +73,19 @@ fn ask_input(app: &mut LoopcraftApp, ui: &mut Ui) {
         if inputs.is_empty() {
             Text::new("No audio input was found: connect one and press Record again.").show(ui);
         }
-        for (n, (words, params)) in inputs.iter().enumerate() {
-            if Button::new(words.clone()).automation_key(format!("recordInput.{n}")).show(ui).clicked() {
-                picked = Some(params.clone());
+        for (n, input) in inputs.iter().enumerate() {
+            if Button::new(crate::settings::input_name(*input)).automation_key(format!("recordInput.{n}")).show(ui).clicked() {
+                picked = Some(*input);
             }
         }
     });
     if app.escaped(ui.ctx(), dialog.output.response.id) {
         open = false;
     }
-    if let Some(params) = picked {
-        app.exec("options.set", params);
+    if let Some(input) = picked {
         if let Some(track) = empty_track(app)
             && app.exec("playlist.prepareVoiceTrack", json!({"track": track})).is_some()
+            && app.exec("playlist.trackInput", json!({"track": track, "channel": input.channel, "stereo": input.stereo})).is_some()
         {
             record_now(app);
         } else if app.status.is_empty() {
@@ -96,7 +96,7 @@ fn ask_input(app: &mut LoopcraftApp, ui: &mut Ui) {
     app.record_ask = open;
 }
 
-/// The track that records audio: the armed one, else the first linked to a mixer track that holds
+/// The track that records audio: the armed one, else the first with an input, linked to a mixer track, that holds
 /// nothing but audio.
 fn audio_track(app: &LoopcraftApp) -> Option<usize> {
     let project = &app.session.project;
@@ -104,6 +104,7 @@ fn audio_track(app: &LoopcraftApp) -> Option<usize> {
     app.session.view.arrange.armed.filter(|track| usable(*track)).or_else(|| {
         (0..project.tracks.len()).find(|&track| {
             usable(track)
+                && project.tracks[track].input.is_some()
                 && project.tracks[track].insert.is_some()
                 && project.clips.iter().filter(|clip| clip.track == track).all(|clip| matches!(clip.source, ClipSource::Audio { .. }))
         })

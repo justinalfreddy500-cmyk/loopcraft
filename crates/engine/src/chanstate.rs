@@ -62,7 +62,11 @@ fn load_state(s: &mut Session, p: &Value) -> Result<Value> {
     // The file is held to what a project keeps true of its channels, by the project's own rules.
     let mut scratch = Project { channels: vec![state], ..Project::default() };
     scratch.sanitise();
-    let state = scratch.channels.pop().ok_or_else(|| not_a_state("it holds no channel".into()))?;
+    let mut state = scratch.channels.pop().ok_or_else(|| not_a_state("it holds no channel".into()))?;
+    // An installed plugin is loaded anew, in the state the file has.
+    if let Some(hosted) = state.plugin.hosted.as_deref_mut() {
+        hosted.uid = 0;
+    }
     let i = index(p, "channel", s.channel)?;
     let channel = s.edit().channels.get_mut(i).ok_or_else(|| missing("channel", i))?;
     let (id, was, kind) = (channel.id, channel.plugin.kind, state.plugin.kind);

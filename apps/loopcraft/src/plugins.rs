@@ -63,6 +63,10 @@ impl PluginHost for Plugins {
         loopcraft_plugins::idle();
     }
 
+    fn put_editors_away(&mut self, away: bool) {
+        loopcraft_plugins::put_editors_away(away);
+    }
+
     fn open_editor(&mut self, handle: u64, title: &str) -> Result<(), String> {
         loopcraft_plugins::open_editor(handle, title)?;
         self.editors.retain(|&opened| opened != handle && loopcraft_plugins::editor_open(opened));
@@ -93,6 +97,19 @@ impl PluginHost for Plugins {
 
     fn take_editor_picks(&mut self) -> Vec<(u64, u32)> {
         loopcraft_plugins::take_editor_picks()
+    }
+
+    fn take_edited(&mut self) -> bool {
+        // (What a plugin says while the project loads it, before any editor was shown, is no edit.)
+        loopcraft_plugins::take_edited() && !self.editors.is_empty()
+    }
+
+    fn take_late(&mut self) -> bool {
+        loopcraft_plugins::take_late()
+    }
+
+    fn take_stopped(&mut self) -> Vec<String> {
+        loopcraft_plugins::take_stopped()
     }
 
     fn stopped(&self, handle: u64) -> Option<String> {

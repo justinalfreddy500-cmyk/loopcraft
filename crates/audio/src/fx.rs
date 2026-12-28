@@ -167,6 +167,8 @@ pub(crate) struct FxChain {
     sample_rate: f32,
     /// The mixer track's own equalizer: per side, its three bands.
     track_eq: [[Biquad; 3]; 2],
+    /// Blocks that went past an installed effect because something else held it, since last asked.
+    pub missed: u32,
 }
 
 impl FxChain {
@@ -381,7 +383,7 @@ impl FxChain {
             })
             .collect();
         let rest = slots.iter().map(|(_, state)| Rest::of(state, true)).collect();
-        FxChain { slots, quiet: vec![0; effects.len()], rest, sample_rate: sr, track_eq: Default::default() }
+        FxChain { slots, quiet: vec![0; effects.len()], rest, sample_rate: sr, track_eq: Default::default(), missed: 0 }
     }
 
     /// Whether nothing is left in any effect's memory.
@@ -495,7 +497,11 @@ impl FxChain {
                 (PluginKind::HostedEffect, State::Hosted(dry)) => {
                     // One that is not loaded, or that its editor holds this block, passes the sound through.
                     let shared = slot.plugin.hosted.as_deref().and_then(|h| hosts.get(h.uid));
-                    let Some(Ok(mut plugin)) = shared.map(|shared| shared.try_lock()) else { continue };
+                    let Some(shared) = shared else { continue };
+                    let Some(mut plugin) = crate::hosted::play(shared) else {
+                        self.missed = self.missed.saturating_add(1);
+                        continue;
+                    };
                     // What automation sends it, for the block it processes now.
                     // (Only for the plugin they were meant for, as for an instrument.)
                     let sent = slot.plugin.hosted.as_deref().filter(|h| hosts.plays(h)).map_or(&[][..], |h| sent.of(h.uid));
@@ -511,6 +517,9 @@ impl FxChain {
                     let still = crate::hosted::Transport { tempo: f64::from(tempo), ..Default::default() };
                     for (start, end, transport) in crate::hosted::parts(transports, l.len(), &still) {
                         let (Some(bl), Some(br)) = (l.get_mut(start..end), r.get_mut(start..end)) else { break };
+                        if let (Some(kl), Some(kr)) = (key[0].get(start..end), key[1].get(start..end)) {
+                            plugin.key(kl, kr);
+                        }
                         plugin.process(&[], transport, bl, br);
                     }
                     if mix < 1.0 {

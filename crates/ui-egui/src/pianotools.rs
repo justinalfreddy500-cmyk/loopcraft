@@ -62,6 +62,8 @@ const TIMING: f64 = 96.0;
 /// What a clip tool works on: handed over as the dialog opens, and not shown.
 const CLIP: (&str, &str, Input) = ("clip", "", Input::Fixed);
 const CLIPS: (&str, &str, Input) = ("clips", "", Input::Fixed);
+/// The mixer track a tool works on, likewise.
+const INSERT: (&str, &str, Input) = ("insert", "", Input::Fixed);
 
 pub(crate) const TOOLS: &[Tool] = &[
     Tool {
@@ -201,6 +203,27 @@ pub(crate) const TOOLS: &[Tool] = &[
         label: "Chop at transients",
         command: "playlist.chop",
         fields: &[CLIP, ("sensitivity", "Sensitivity", Input::Number(0.0, 1.0, 0.5, 0.05))],
+    },
+    Tool { id: "tempoBpm", label: "Sample tempo", command: "playlist.fitTempo", fields: &[CLIP, ("bpm", "BPM", Input::Number(10.0, 522.0, 120.0, 0.5))] },
+    Tool { id: "tempoBeats", label: "Sample length", command: "playlist.fitTempo", fields: &[CLIP, ("beats", "Beats", Input::Number(1.0, 1024.0, 4.0, 1.0))] },
+    // The mixer's clock: how late a track plays.
+    Tool {
+        id: "latencyMs",
+        label: "Track latency",
+        command: "mixer.set",
+        fields: &[INSERT, ("delay_ms", "Milliseconds", Input::Number(0.0, 500.0, 0.0, 0.1))],
+    },
+    Tool {
+        id: "latencySamples",
+        label: "Track latency",
+        command: "mixer.set",
+        fields: &[INSERT, ("delay_samples", "Samples", Input::Number(0.0, 96_000.0, 0.0, 1.0))],
+    },
+    Tool {
+        id: "latencyBeats",
+        label: "Track latency",
+        command: "mixer.set",
+        fields: &[INSERT, ("delay_beats", "Beats", Input::Number(0.0, 8.0, 0.0, 0.05))],
     },
     Tool {
         id: "stripSilence",

@@ -144,11 +144,36 @@ take away without writing a file.
   region or loop marker, a song with an End marker goes round the whole song, and each pass through
   it is a take the same way. A clip's
   menu then has **Use this take**, **Use next take**, **Use previous take** and **Delete other
-  takes**; the take that plays is drawn on top. With Loop record off, a loop region or loop marker
+  takes**; the take that plays is drawn on top. To put one voice together from the best parts of
+  several takes, see [Several takes, one voice](#several-takes-one-voice). With Loop record off, a loop region or loop marker
   keeps only its first pass, while going round the whole song keeps the recording whole as one
   clip, as does a song with no End marker, which plays on.
   A sliver of a pass after the last wrap (under a quarter of a second) is not kept; at most the
   last 32 passes are.
+
+### Several takes, one voice
+
+Sing the same part a few times round a loop, then pick the best of each take:
+
+1. Click the arrow button on the track's header (it is there once the track has takes), or **Show
+   takes** in the clip's menu. Each take opens in a row of its own under the track, in the order
+   you sang them. What you hear is in colour; the rest is grey.
+2. Drag across a part of a take: from now on that part plays from that take. It can be a phrase, a
+   word or a breath, anywhere in the take; it does not snap to the grid. A click uses the part
+   between the two joins around the pointer; a double click uses the whole take.
+3. Click the arrow button again (or **Hide takes**) to put the takes away. The track shows one
+   voice made of its pieces.
+
+Where two takes meet they cross over for about 10 ms, so the join does not click. Joining in a
+breath or a silence hides it best. The takes stay whole and in time with the song: open them again
+and choose another part whenever you like, and undo takes back a choice at a time. No audio file is
+changed or written.
+
+The pieces are clips: each has its own gain and fades. They move, copy, mute and delete together,
+takes and all, while **Options ▸ Enable groups** is on. **Use this take** plays the whole of one take
+again; **Delete other takes** keeps the voice as it is and lets the takes go; **Ungroup** puts the
+takes back in the lane as muted clips. The takes of one track at a time are open. A take played
+backwards has to be played forwards first.
 
 ### Inputs and channels
 
@@ -187,6 +212,33 @@ Measure two or three times: results can differ by up to a buffer, as where in a 
 begins differs from take to take. A take begun by **Start on input** is not moved: its first sound
 is put where the song starts.
 
+### Record points
+
+The button beside a mixer track's input, and the speaker on the header of the playlist track linked to it, open the same menu; its first part, **Record**, says where on its way
+through the track what you record is taken from. The button shows it in a few letters:
+
+- **External input only** (EXT): the input as the sound card hands it over. A track with an input starts
+  like this. Effects, equalizer and fader do not touch the file.
+- **External and mixer input** (MIX): the input together with all that plays into the track, before its
+  effects.
+- **Post effects** (FX): after the last effect: the voice with its tuning, compression and reverb in the file.
+- **Post EQ** (EQ): after the track's equalizer too. A track with no input starts like this.
+- **Post level and panning** (LVL): after its fader and pan as well, even while the track is muted.
+- **Post track** (POST): what leaves the track. Muted, it records silence.
+
+A track with no input, **(none)**, records its own sound at that point: an instrument, a loop, other tracks
+sent into it: no microphone is recorded or heard until you pick one.
+
+A playlist track and the mixer track it is linked to have one input. Pick it on either and both have it;
+link a playlist track that has an input and the mixer track takes it, link one that has none and it takes
+the mixer track's. Picking an input arms the track. The project keeps which track is armed, so its input is
+live again, through its effects, when you open it.
+
+At every point but the first the input passes through the track and on to the master all the time, even with
+**Monitor external input** off: use headphones. It needs the input at the output's sample rate. The clip of
+such a take plays straight into the master, so it does not go through the track's effects twice; a take of
+the external input alone plays through the track. The point is saved with the project.
+
 ### Monitoring
 
 **Options ▸ Monitor input** (also on the Audio tab) passes the live input to the output through the
@@ -196,6 +248,19 @@ output buffer of latency to what the devices have, and needs the input and the o
 sample rate: if the output comes back from an outage at another one, monitoring goes silent,
 switches itself off and says why. If the input stops for a moment the monitor goes silent for a moment; if the output
 falls behind, the oldest sound is dropped (a click) rather than the monitor drifting later.
+
+Each mixer track also says for itself when its own input is heard through it, under **Monitor external
+input** (the button beside its input in the mixer, or the speaker of its playlist track):
+
+- **Off:** never (but see the record points above). The input is only recorded and metered. Use it when the sound card already lets you
+  hear yourself (direct monitoring), or when you listen on speakers.
+- **When armed:** while the track is armed for recording. Every track starts like this.
+- **On:** always. Several tracks can be on at once, each with its own input: a microphone on one and a
+  guitar on another. It is saved with the project.
+
+The speaker on the playlist track's header is lit while its input is heard. If a choice leaves the input unheard
+(no input picked, or the track not armed) the hint bar says why.
+None of this silences what the mixer track itself plays, its plugins' sound included.
 
 The meter beside it shows the input's level while the input is open (monitoring, a take or a
 measurement). The red light lights when the input reaches full scale and stays lit until you click

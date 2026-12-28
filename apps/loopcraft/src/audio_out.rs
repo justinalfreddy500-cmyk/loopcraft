@@ -24,14 +24,15 @@ use std::time::{Duration, Instant};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, SizedSample};
 use loopcraft_audio::{Callback, Renderer};
-use loopcraft_engine::prefs::Prefs;
+use loopcraft_engine::prefs::{Prefs, SYSTEM_DEVICE};
+use loopcraft_plugins::asio;
 use loopcraft_ui_egui::{AudioSettingsHost, Latency};
 
 use crate::song_clock::SongClock;
 
 type Waker = Arc<dyn Fn() + Send + Sync>;
 
-/// What to open: the device by name (empty: the system default), and the buffer in frames and
+/// What to open: the device by name (empty: the one that suits best, [`crate::best_driver`]), and the buffer in frames and
 /// rate in Hz (0: the device's own).
 #[derive(Clone, Default, PartialEq, Eq)]
 struct Request {
@@ -83,7 +84,7 @@ fn stream<T: SizedSample + FromSample<f32>>(
     // Room for any usual buffer, so the callback does not have to make it.
     let mut stereo: Vec<f32> = Vec::with_capacity(2 * 8192);
     let mut callback = Callback::default();
-    let mut first = true;
+    let (mut first, mut fresh) = (true, true);
     let failed = signals.clone();
     device
         .build_output_stream(
@@ -95,9 +96,14 @@ fn stream<T: SizedSample + FromSample<f32>>(
                     signals.delay.store((late.as_secs_f64() * rate) as u32, Ordering::Relaxed);
                 }
                 stereo.resize(out.len() / channels * 2, 0.0);
+                // The system hands this thread over as an ordinary one: whatever else the computer is
+                // busy with would go before the sound. (An ASIO driver's thread has its priority.)
+                if std::mem::take(&mut fresh) && !loopcraft_plugins::crew::promote() {
+                    log::warn!("audio output: no real-time priority");
+                }
                 if signals.live.load(Ordering::Acquire) {
                     clock.render(clock.now(), (out.len() / channels) as f64 / rate.max(1.0), std::mem::take(&mut first));
-                    // Never waits: while the interface holds the renderer, the block is a fade to silence.
+                    // Waits for the renderer for a part of the block at most; past it, a fade to silence.
                     let started = std::time::Instant::now();
                     callback.fill(&renderer, &mut stereo, || started.elapsed().as_secs_f64());
                 } else {
@@ -310,7 +316,7 @@ fn choices(req: &Request) -> Vec<Result<(cpal::Device, u32, u32), String>> {
         }
     };
     let chosen = named(host.output_devices().ok().into_iter().flatten(), &req.device);
-    let missing = chosen.is_none() && !req.device.is_empty();
+    let missing = chosen.is_none() && !req.device.is_empty() && req.device != SYSTEM_DEVICE;
     chosen.into_iter().chain(host.default_output_device()).for_each(&mut add);
     if missing {
         choices.insert(0, Err(format!("'{}' is not connected", req.device)));
@@ -347,7 +353,20 @@ fn attempt(req: &Request, renderer: &Arc<Mutex<Renderer>>, interface: &Interface
     if cancelled.load(Ordering::Relaxed) {
         return tell(Told::Failed(SUPERSEDED.into()));
     }
-    let (device, rate, buffer) = match choices(req).into_iter().nth(trial.choice) {
+    // An ASIO driver is tried first; the system's default device stands in if it will not open.
+    let mut req = req.clone();
+    let mut choice = trial.choice;
+    let picked = req.device.is_empty().then(|| crate::best_driver::best(""));
+    if let Some(best) = &picked {
+        req.device.clone_from(best);
+    }
+    if let Some(name) = req.device.strip_prefix(asio::PREFIX) {
+        match choice.checked_sub(1) {
+            None => return attempt_asio(name, &req, renderer, interface, clock, trial, picked.as_deref()),
+            Some(next) => (choice, req.device, req.rate, req.buffer) = (next, String::new(), 0, 0),
+        }
+    }
+    let (device, rate, buffer) = match choices(&req).into_iter().nth(choice) {
         Some(Ok(choice)) => choice,
         Some(Err(e)) => return tell(Told::Failed(e)),
         None => return tell(Told::NoMore),
@@ -367,10 +386,30 @@ fn attempt(req: &Request, renderer: &Arc<Mutex<Renderer>>, interface: &Interface
         Ok(()) if signals.failed.load(Ordering::Relaxed) => tell(Told::Failed(STOPPED_EARLY.into())),
         Ok(()) => {
             tell(Told::Playing(device.description().map(|desc| desc.name().to_owned()).unwrap_or_else(|_| "Unnamed device".into()), config));
-            // (Nothing is sent: it ends when the other side is dropped.)
-            let _ = trial.stop.recv();
+            hold(trial, renderer, picked.as_deref(), None);
         }
         Err(e) => tell(Told::Failed(e)),
+    }
+}
+
+/// Holds a playing stream until it is let go of; a driver that asks to be opened again (`reset`) is
+/// said to have failed. So is a device `picked` for the user once another suits better, which opens
+/// that one: at once if its own is gone, else (an interface was plugged in) when the song stands
+/// still. Seen twice in a row, as an interface is listed a little before its driver can open it.
+fn hold(trial: &Trial, renderer: &Mutex<Renderer>, picked: Option<&str>, reset: Option<&AtomicBool>) {
+    let (mut looked, mut before) = (Instant::now(), picked.map(str::to_owned));
+    // (Nothing is sent: it ends when the other side is dropped.)
+    while matches!(trial.stop.recv_timeout(WATCH), Err(RecvTimeoutError::Timeout)) {
+        if reset.is_some_and(|reset| reset.load(Ordering::Relaxed)) {
+            trial.signals.failed.store(true, Ordering::Relaxed);
+        }
+        let Some(picked) = picked.filter(|_| looked.elapsed() >= REOPEN) else { continue };
+        let best = crate::best_driver::best(picked);
+        let settled = before.as_ref() == Some(&best);
+        if best != picked && settled && (!picked.is_empty() || renderer.try_lock().is_ok_and(|held| !held.playing)) {
+            trial.signals.failed.store(true, Ordering::Relaxed);
+        }
+        (looked, before) = (Instant::now(), Some(best));
     }
 }
 
@@ -601,6 +640,8 @@ pub struct AudioHost {
     renderer: Arc<Mutex<Renderer>>,
     /// The chosen input device's name, read by `audio_in` when a take starts.
     input: Arc<Mutex<String>>,
+    /// The input device asked for: empty, it is the output's ([`AudioHost::follow`]).
+    wanted_input: String,
     interface: Interface,
     clock: Arc<SongClock>,
     worker: Option<Worker>,
@@ -610,10 +651,70 @@ pub struct AudioHost {
     test_open: Option<Arc<Attempt>>,
 }
 
+/// The system's output devices connected right now.
+pub fn connected_outputs() -> Vec<String> {
+    names(cpal::default_host().output_devices().ok())
+}
+
 /// The output and input devices connected right now.
 fn connected() -> [Vec<String>; 2] {
     let host = cpal::default_host();
-    [names(host.output_devices().ok()), names(host.input_devices().ok())]
+    let mut lists = [names(host.output_devices().ok()), names(host.input_devices().ok())];
+    // Installed ASIO drivers are listed after the system's own devices.
+    for list in &mut lists {
+        list.extend(asio::drivers().into_iter().map(|name| format!("{}{name}", asio::PREFIX)));
+    }
+    lists
+}
+
+/// Plays through an ASIO driver, as [`attempt`] does through a system device.
+fn attempt_asio(
+    name: &str,
+    req: &Request,
+    renderer: &Arc<Mutex<Renderer>>,
+    interface: &Interface,
+    clock: &Arc<SongClock>,
+    trial: &Trial,
+    picked: Option<&str>,
+) {
+    let Trial { signals, cancelled, .. } = trial;
+    let tell = |told| drop(trial.told.send(told));
+    // The driver's rate is known once it is open.
+    let rate = Arc::new(AtomicU32::new(48000));
+    let delay = Arc::new(AtomicU32::new(0));
+    let (r, s, c, hz, late) = (renderer.clone(), signals.clone(), clock.clone(), rate.clone(), delay.clone());
+    let mut callback = Callback::default();
+    let mut first = true;
+    let fill: asio::Output = Box::new(move |stereo: &mut [f32]| {
+        let frames = stereo.len() / 2;
+        s.block.store(u32::try_from(frames).unwrap_or(u32::MAX), Ordering::Relaxed);
+        s.delay.store(late.load(Ordering::Relaxed), Ordering::Relaxed);
+        if s.live.load(Ordering::Acquire) {
+            c.render(c.now(), frames as f64 / f64::from(hz.load(Ordering::Relaxed).max(1)), std::mem::take(&mut first));
+            let started = std::time::Instant::now();
+            callback.fill(&r, stereo, || started.elapsed().as_secs_f64());
+        }
+    });
+    let failed = Arc::new(AtomicBool::new(false));
+    let (info, _guard) = match asio::play(name, req.rate, req.buffer, fill, failed.clone()) {
+        Ok(opened) => opened,
+        Err(e) => return tell(Told::Failed(e)),
+    };
+    rate.store(info.rate, Ordering::Relaxed);
+    delay.store(info.output_latency, Ordering::Relaxed);
+    let hz = info.rate as f32;
+    let play = || {
+        started(signals, cancelled, FIRST)?;
+        interface.awake_for(renderer, hz, signals, cancelled)
+    };
+    match go_live(renderer, hz, signals, cancelled, play) {
+        Ok(()) => {
+            let config = cpal::StreamConfig { channels: 2, sample_rate: info.rate, buffer_size: cpal::BufferSize::Default };
+            tell(Told::Playing(req.device.clone(), config));
+            hold(trial, renderer, picked, Some(&failed));
+        }
+        Err(e) => tell(Told::Failed(e)),
+    }
 }
 
 impl AudioHost {
@@ -640,6 +741,7 @@ impl AudioHost {
         AudioHost {
             renderer,
             input,
+            wanted_input: String::new(),
             interface: Interface::default(),
             clock: Arc::default(),
             worker: None,
@@ -647,6 +749,16 @@ impl AudioHost {
             #[cfg(test)]
             test_open: None,
         }
+    }
+
+    /// An input that is not chosen is that of the ASIO driver the output opened (such drivers run one
+    /// at a time), else the system's default. One that is chosen is heard through that driver too if
+    /// it is of the same interface.
+    fn follow(&self, opened: &Opened) {
+        let wanted = self.wanted_input.as_str();
+        let driver = opened.text.lines().next().filter(|name| name.starts_with(asio::PREFIX));
+        let device = driver.filter(|driver| wanted.is_empty() || crate::best_driver::same_interface(driver, wanted)).unwrap_or(wanted);
+        device.clone_into(&mut self.input.lock().unwrap_or_else(PoisonError::into_inner));
     }
 
     /// Notes how far the song is in `clock`, shared with `audio_in`.
@@ -692,10 +804,15 @@ impl AudioSettingsHost for AudioHost {
 
     fn start_apply(&mut self, prefs: &Prefs) -> Option<Result<String, String>> {
         *self.input.lock().unwrap_or_else(PoisonError::into_inner) = prefs.input_device.clone();
-        let request = Request { device: prefs.output_device.clone(), buffer: prefs.buffer_size, rate: prefs.sample_rate };
+        self.wanted_input.clone_from(&prefs.input_device);
+        // An interface heard through its ASIO driver is played through it as well.
+        let together = crate::best_driver::same_interface(&prefs.input_device, &prefs.output_device);
+        let device = if together { &prefs.input_device } else { &prefs.output_device };
+        let request = Request { device: device.clone(), buffer: prefs.buffer_size, rate: prefs.sample_rate };
         if let Some(worker) = self.worker.as_ref().filter(|w| w.request == request) {
             // Only the input changed, and the output is playing: leave it so.
             if let Some(opened) = worker.playing() {
+                self.follow(opened);
                 return Some(Ok(opened.text.clone()));
             }
             // Still opening: it delivers through `poll`.
@@ -740,6 +857,9 @@ impl AudioSettingsHost for AudioHost {
             }
         };
         worker.state = Some(outcome.clone());
+        if let Ok(opened) = &outcome {
+            self.follow(opened);
+        }
         Some(outcome.map(|opened| opened.text))
     }
 
@@ -765,6 +885,9 @@ impl AudioSettingsHost for AudioHost {
             return Err("the audio output could not be opened".into());
         };
         worker.state = Some(outcome.clone());
+        if let Ok(opened) = &outcome {
+            self.follow(opened);
+        }
         outcome.map(|opened| opened.text)
     }
 
@@ -1170,6 +1293,18 @@ mod tests {
         assert_eq!(host.start_apply(&input), Some(Ok("DAC".into())));
         assert!(!cancelled.load(Ordering::Relaxed));
 
+        // An input that is not chosen is the ASIO driver's that plays, one that is chosen its own.
+        let heard = |host: &AudioHost| host.input.lock().unwrap().clone();
+        assert_eq!(heard(&host), "Mic");
+        assert!(host.start_apply(&prefs).is_some());
+        assert_eq!(heard(&host), "");
+        assert!(ready_tx.send(Ok(opened("ASIO: DAC\n48000 Hz, 2 ch"))).is_ok());
+        assert!(host.poll().is_some_and(|said| said.is_ok()));
+        assert_eq!(heard(&host), "ASIO: DAC");
+        let system = Prefs { input_device: SYSTEM_DEVICE.into(), ..prefs.clone() };
+        assert!(host.start_apply(&system).is_some());
+        assert_eq!(heard(&host), SYSTEM_DEVICE);
+
         // When the worker disconnects without replying, poll reports failure cleanly.
         let (ready_tx, ready_rx) = mpsc::channel();
         drop(ready_tx);
@@ -1204,7 +1339,7 @@ mod virtual_device_tests {
     use crate::audio_in::CpalIn;
     use loopcraft_audio::{MonitorRing, SampleBank};
     use loopcraft_project::Project;
-    use loopcraft_ui_egui::{AudioRecorder, Monitored};
+    use loopcraft_ui_egui::{AudioRecorder, Monitored, MonitoredInput};
 
     #[test]
     fn selected_device_plays_and_captures_at_the_negotiated_rate() -> Result<(), Box<dyn std::error::Error>> {
@@ -1270,7 +1405,8 @@ mod virtual_device_tests {
         assert!(in_woke.load(Ordering::Relaxed), "background input probe must wake the interface");
 
         let ring = Arc::new(MonitorRing::new(1024));
-        input.monitor(Some(Monitored { ring: ring.clone(), channel: 0, stereo: true, rate: info.latency.rate }))?;
+        let heard = MonitoredInput { ring: ring.clone(), channel: 0, stereo: true };
+        input.monitor(Some(Monitored { inputs: vec![heard], level: (0, true), rate: info.latency.rate }))?;
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while ring.is_empty() && std::time::Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(5));

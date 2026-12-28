@@ -43,8 +43,18 @@ impl Hosted for Held {
     }
 }
 
-struct Half;
+/// The stand-in that notes the thread each of its blocks is played on, by its uid, in [`WHERE`].
+struct Where(u64);
 
+pub(super) static WHERE: Mutex<Vec<(u64, std::thread::ThreadId)>> = Mutex::new(Vec::new());
+
+impl Hosted for Where {
+    fn process(&mut self, _notes: &[Note], _transport: &Transport, _l: &mut [f32], _r: &mut [f32]) {
+        WHERE.lock().unwrap().push((self.0, std::thread::current().id()));
+    }
+}
+
+struct Half;
 impl Hosted for Half {
     fn process(&mut self, notes: &[Note], _transport: &Transport, l: &mut [f32], r: &mut [f32]) {
         assert!(notes.is_empty(), "an effect is handed no notes");
@@ -98,6 +108,29 @@ impl Hosted for Saving {
             changed.notify_all();
             let state = changed.wait_while(state, |state| *state != 2).unwrap();
             Some(vec![*state])
+        }))
+    }
+}
+
+/// The stand-in effect that halves what it is handed and takes [`SLOW_SAVE`] to say its state, as a
+/// plugin that holds a whole take does. As installed plugins do, it is read off its lock.
+struct Slow;
+
+const SLOW_SAVE: std::time::Duration = std::time::Duration::from_millis(60);
+
+impl Hosted for Slow {
+    fn process(&mut self, _notes: &[Note], _transport: &Transport, l: &mut [f32], r: &mut [f32]) {
+        l.iter_mut().chain(r.iter_mut()).for_each(|x| *x *= 0.5);
+    }
+
+    fn save(&mut self) -> Option<Vec<u8>> {
+        self.saver().and_then(|read| read())
+    }
+
+    fn saver(&self) -> Option<hosted::Saver> {
+        Some(Box::new(|| {
+            std::thread::sleep(SLOW_SAVE);
+            Some(vec![1])
         }))
     }
 }
@@ -167,6 +200,58 @@ impl Hosted for Knobs {
     }
 }
 
+/// The stand-in effect with a sidechain input: it puts out what it is handed there, in place of
+/// its sound, and notes each time that is switched, by its uid, in [`SWITCHED`].
+struct Keyed(u64, [Vec<f32>; 2]);
+
+static SWITCHED: Mutex<Vec<(u64, bool)>> = Mutex::new(Vec::new());
+
+impl Hosted for Keyed {
+    fn process(&mut self, _notes: &[Note], _transport: &Transport, l: &mut [f32], r: &mut [f32]) {
+        for (out, key) in [l, r].into_iter().zip(&mut self.1) {
+            assert!(key.is_empty() || key.len() == out.len(), "as long as its block");
+            key.resize(out.len(), 0.0);
+            out.copy_from_slice(key);
+            key.clear();
+        }
+    }
+
+    fn takes_key(&self) -> bool {
+        true
+    }
+
+    fn key_switch(&self) -> Option<hosted::KeySwitch> {
+        let uid = self.0;
+        Some(Box::new(move |on| SWITCHED.lock().unwrap().push((uid, on))))
+    }
+
+    fn key(&mut self, l: &[f32], r: &[f32]) {
+        self.1 = [l.to_vec(), r.to_vec()];
+    }
+}
+
+/// The stand-in effect that changes how late it is: by [`CHANGING`], and by half of that once told
+/// that it plays into a file.
+struct Changing;
+
+static CHANGING: std::sync::LazyLock<Arc<std::sync::atomic::AtomicU32>> = std::sync::LazyLock::new(Default::default);
+
+impl Hosted for Changing {
+    fn process(&mut self, _notes: &[Note], _transport: &Transport, _l: &mut [f32], _r: &mut [f32]) {}
+
+    fn latency(&self) -> usize {
+        CHANGING.load(Ordering::SeqCst) as usize
+    }
+
+    fn late(&self) -> Option<Arc<std::sync::atomic::AtomicU32>> {
+        Some(CHANGING.clone())
+    }
+
+    fn for_file(&self) -> Option<Box<dyn FnOnce() + Send>> {
+        Some(Box::new(|| CHANGING.store(CHANGING.load(Ordering::SeqCst) / 2, Ordering::SeqCst)))
+    }
+}
+
 /// The loads of the plugin with uid [`COUNTED`], which only the test that counts them uses: the
 /// other tests load theirs at the same time.
 static LOADS: AtomicUsize = AtomicUsize::new(0);
@@ -183,7 +268,11 @@ impl Loader for Stand {
         match entry.id.as_str() {
             "held" => Ok(Box::new(Held(Vec::new()))),
             "pulse" => Ok(Box::new(Pulse)),
+            "where" => Ok(Box::new(Where(entry.uid))),
             "half" => Ok(Box::new(Half)),
+            "slow" => Ok(Box::new(Slow)),
+            "keyed" => Ok(Box::new(Keyed(entry.uid, Default::default()))),
+            "changing" => Ok(Box::new(Changing)),
             "touched" => Ok(Box::new(Touched)),
             "clock" => Ok(Box::new(Clock(entry.uid, rate))),
             "saving" => Ok(Box::new(Saving)),
@@ -196,17 +285,33 @@ impl Loader for Stand {
     }
 }
 
-fn entry(id: &str, uid: u64) -> Entry {
+pub(super) fn entry(id: &str, uid: u64) -> Entry {
     Entry { path: "stand.clap".into(), id: id.into(), name: id.into(), uid, ..Entry::default() }
 }
 
 /// A project at 120 BPM whose one channel is the stand-in instrument, centred, at full level.
-fn project() -> Project {
+pub(super) fn project() -> Project {
     hosted::set_loader(Box::new(Stand));
     let mut p = Project { tempo: 120.0, ..Project::default() };
     p.channels[0].plugin = Plugin::of_hosted(entry("held", 1), true);
     p.channels[0].volume = 1.0;
     p
+}
+
+#[test]
+fn a_plugin_that_changes_how_late_it_is_is_planned_for_again_and_goes_on() {
+    let mut p = project();
+    p.mixer[1].effects = vec![EffectSlot { plugin: Plugin::of_hosted(entry("changing", 171), false), ..EffectSlot::default() }];
+    CHANGING.store(40, Ordering::SeqCst);
+    let first = Hosts::build(&p, 48000.0, &Hosts::default());
+    assert!(first.fits(&p, 48000.0) && first.delay(171) == 40);
+    CHANGING.store(90, Ordering::SeqCst);
+    assert!(!first.fits(&p, 48000.0) && first.delay(171) == 40, "what it was planned with stays, until it is planned again");
+    let second = Hosts::build(&p, 48000.0, &first);
+    assert!(second.fits(&p, 48000.0) && second.delay(171) == 90);
+    assert!(Arc::ptr_eq(second.get(171).unwrap(), first.get(171).unwrap()), "the copy goes on");
+    let file = Hosts::build_for_file(&p, 48000.0);
+    assert!(file.fits(&p, 48000.0) && file.delay(171) == 45, "told that it plays into a file, before it is planned for");
 }
 
 #[test]
@@ -553,13 +658,17 @@ fn a_plugins_state_is_read_for_a_change_of_rate_without_holding_it() {
     };
     let (state, changed) = &SAVING;
     drop(changed.wait_while(state.lock().unwrap(), |state| *state != 1).unwrap());
-    // ...while the project is saved: the copy is free for it.
+    // ...while the project is saved, which reads it likewise: the copy is free all along.
+    let saver = {
+        let (mut p, old) = (p.clone(), old.clone());
+        std::thread::spawn(move || old.store(&mut p))
+    };
+    std::thread::sleep(std::time::Duration::from_millis(50));
     assert!(shared.try_lock().is_ok(), "the copy is not held while its state is read");
-    let mut saved = p.clone();
-    old.store(&mut saved);
     *state.lock().unwrap() = 2;
     changed.notify_all();
     assert!(worker.join().unwrap().get(74).is_some());
+    assert_eq!(saver.join().unwrap(), 1);
 }
 
 /// A project whose master holds an effect as late as its rate in kHz, at `uid`.
@@ -1091,6 +1200,59 @@ fn a_hosted_effect_works_on_its_track_and_one_that_does_not_load_passes_the_soun
     assert!((level(&p) - dry).abs() < 1e-6, "one that did not load passes the sound through");
 }
 
+/// The instrument on mixer track 1 alone, and the effect with a sidechain on track 2.
+fn keyed(uid: u64) -> Project {
+    let mut p = project();
+    let id = p.channels[0].id;
+    p.patterns[0].notes.insert(id, vec![Placed { start: 0, len: 2 * STEP, vel: 1.0, ..Placed::default() }, Placed { start: 5 * STEP, len: STEP, vel: 0.5, ..Placed::default() }]);
+    p.channels[0].insert = 1;
+    p.mixer[2].effects.push(EffectSlot { plugin: Plugin::of_hosted(entry("keyed", uid), false), ..EffectSlot::default() });
+    p
+}
+
+#[test]
+fn an_installed_effect_is_handed_what_is_sent_to_the_sidechain_of_its_track() {
+    let mut p = keyed(150);
+    let play = |p: &Project| render_offline(Arc::new(p.clone()), Arc::new(SampleBank::new()), 48000, PlayMode::Pattern(0), 0.0).channels;
+    let direct = play(&p);
+    assert!(direct[0].iter().any(|x| *x > 0.1));
+    p.mixer[1].to_master = false;
+    assert!(play(&p)[0].iter().all(|x| *x == 0.0), "nothing sent, nothing heard");
+    p.mixer[1].sends = vec![loopcraft_project::Send { to: 2, level: 1.0, sidechain: true }];
+    let through = play(&p);
+    for (a, b) in direct.iter().zip(&through) {
+        assert_eq!(a.len(), b.len());
+        assert!(a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-4), "the very sound of the other track, frame by frame");
+    }
+}
+
+#[test]
+fn a_sidechain_input_is_switched_on_only_while_something_is_sent_to_it() {
+    let mut p = keyed(151);
+    let switched = || {
+        let mut all = SWITCHED.lock().unwrap();
+        let (ours, rest): (Vec<_>, Vec<_>) = all.drain(..).partition(|(uid, _)| *uid == 151);
+        *all = rest;
+        ours.into_iter().map(|(_, on)| on).collect::<Vec<_>>()
+    };
+    let first = Hosts::build(&p, 48000.0, &Hosts::default());
+    assert!(first.takes_key(151) && !first.takes_key(1) && first.fits(&p, 48000.0) && switched().is_empty());
+    let send = |sidechain| vec![loopcraft_project::Send { to: 2, level: 1.0, sidechain }];
+    p.mixer[1].sends = send(false);
+    assert!(first.fits(&p, 48000.0), "a send that is heard is no sidechain");
+    p.mixer[1].sends = send(true);
+    assert!(!first.fits(&p, 48000.0));
+    let second = Hosts::build(&p, 48000.0, &first);
+    assert!(second.fits(&p, 48000.0) && switched() == [true] && Arc::ptr_eq(second.get(151).unwrap(), first.get(151).unwrap()), "the copy goes on");
+    drop(Hosts::build(&p, 48000.0, &second));
+    assert!(switched().is_empty(), "it was on");
+    p.mixer[1].sends.clear();
+    assert!(!second.fits(&p, 48000.0));
+    // Made and never played: what was made before says what the copy is now all the same.
+    drop(Hosts::build(&p, 48000.0, &second));
+    assert!(second.fits(&p, 48000.0) && switched() == [false]);
+}
+
 #[test]
 fn a_held_note_ends_with_its_note_off_and_the_copies_survive_a_new_build() {
     let mut p = project();
@@ -1469,4 +1631,39 @@ fn a_curve_meant_for_a_plugin_not_loaded_yet_never_reaches_the_one_it_replaces_u
     assert!(r.hosts().plays(&new));
     r.render(&mut out);
     assert_eq!(turned(133), vec![vec![hosted::Change { id: 4, at: 0, value: 0.5 }]]);
+}
+
+/// The stand-in instrument holding a note through the stand-in effect `id` on its mixer track.
+fn held_through(id: &str, uid: u64) -> (Project, Renderer) {
+    let mut p = project();
+    p.channels[0].plugin = Plugin::of_hosted(entry("held", uid), true);
+    p.channels[0].insert = 1;
+    p.mixer[1].effects.push(EffectSlot { plugin: Plugin::of_hosted(entry(id, uid + 1), false), ..EffectSlot::default() });
+    let mut r = Renderer::new(Arc::new(p.clone()), Arc::new(SampleBank::new()), 48000.0);
+    r.note_on(0, 60, 1.0);
+    (p, r)
+}
+
+#[test]
+fn an_effect_goes_on_working_while_its_state_is_read_for_the_project() {
+    let (p, mut r) = held_through("slow", 300);
+    let mut out = vec![0.0; 2 * 256];
+    r.render(&mut out);
+    let level = out[0];
+    assert!(level > 0.1, "the note sounds: {level}");
+    let hosts = r.hosts();
+    let reader = std::thread::spawn(move || {
+        let mut saved = p;
+        hosts.store(&mut saved)
+    });
+    let (mut blocks, mut dry) = (0, 0);
+    while !reader.is_finished() {
+        r.render(&mut out);
+        blocks += 1;
+        dry += usize::from(out.iter().any(|x| (x - level).abs() > 1e-4));
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert_eq!(reader.join().unwrap(), 2, "their states were kept");
+    assert!(blocks > 5, "played while it was read: {blocks}");
+    assert_eq!(dry, 0, "of {blocks} blocks, those the sound went past the effect");
 }

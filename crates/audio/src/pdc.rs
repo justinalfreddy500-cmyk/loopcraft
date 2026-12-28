@@ -41,6 +41,11 @@ impl Hold {
         Hold { sides: [vec![0.0; frames], vec![0.0; frames]], at: 0 }
     }
 
+    /// The frames it holds back.
+    pub fn len(&self) -> usize {
+        self.sides[0].len()
+    }
+
     /// The hold itself when it delays anything.
     pub fn on(&mut self) -> Option<&mut Hold> {
         Some(self).filter(|hold| !hold.sides[0].is_empty())
@@ -97,7 +102,7 @@ impl Plan {
     /// The plan of `project` at `sr`, its installed effects those of `hosts`.
     pub fn of(project: &Project, sr: f32, hosts: &Hosts) -> Plan {
         let most = (MAX_SECS * sr) as usize;
-        let own: Vec<usize> = project.mixer.iter().map(|insert| insert.effects.iter().map(|slot| latency(slot, sr, hosts)).sum::<usize>().min(most)).collect();
+        let own: Vec<usize> = project.mixer.iter().map(|insert| insert.effects.iter().filter(|_| !insert.bypass).map(|slot| latency(slot, sr, hosts)).sum::<usize>().min(most)).collect();
         let longest = loopcraft_project::MAX_TRACK_DELAY_MS;
         let mut offset: Vec<usize> = project.mixer.iter().map(|insert| (insert.delay_ms.clamp(0.0, longest) * 0.001 * sr).round() as usize).collect();
         if offset.iter().all(|frames| *frames == 0) {

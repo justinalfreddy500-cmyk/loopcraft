@@ -60,6 +60,38 @@ fn the_monitored_input_plays_through_its_track_one_block_late_and_not_at_all_whe
 }
 
 #[test]
+fn each_input_reaches_its_own_tracks_and_leaves_their_sound_as_it_was() {
+    let mut r = quiet();
+    let ring = || Arc::new(MonitorRing::new(RING_FRAMES));
+    let (voice, guitar) = (ring(), ring());
+    let set = |r: &mut Renderer, inputs: Vec<(&Arc<MonitorRing>, Vec<usize>)>| {
+        drop(r.set_live_inputs(inputs.into_iter().map(|(ring, tracks)| LiveInput::new(ring.clone(), tracks)).collect()));
+    };
+    let play = |r: &mut Renderer, blocks: usize| {
+        let mut buf = [0.0f32; BLOCK * 2];
+        for _ in 0..blocks {
+            (0..BLOCK).for_each(|_| voice.push(0.25, 0.25));
+            (0..BLOCK).for_each(|_| guitar.push(0.125, 0.125));
+            r.render(&mut buf);
+        }
+        (buf[BLOCK], [2, 3, 4].map(|track| r.peaks[track][0]))
+    };
+    // One input into two tracks, the other into a third: all of them heard together.
+    set(&mut r, vec![(&voice, vec![2, 3]), (&guitar, vec![4])]);
+    let (out, tracks) = play(&mut r, 8);
+    assert!((out - 0.625).abs() < 1e-6, "{out}");
+    assert!(tracks.iter().zip([0.25, 0.25, 0.125]).all(|(peak, level)| (peak - level).abs() < 1e-6), "{tracks:?}");
+    // One of them taken off, the other plays on without a gap.
+    set(&mut r, vec![(&guitar, vec![4])]);
+    let (out, tracks) = play(&mut r, 1);
+    assert!((out - 0.125).abs() < 1e-6 && tracks[..2] == [0.0; 2], "{out} {tracks:?}");
+    // Back on, it starts with what comes from now on: one block late, as at first.
+    set(&mut r, vec![(&voice, vec![2]), (&guitar, vec![4])]);
+    assert!((play(&mut r, 1).0 - 0.125).abs() < 1e-6);
+    assert!((play(&mut r, 1).0 - 0.375).abs() < 1e-6);
+}
+
+#[test]
 fn a_ring_that_overflows_or_runs_dry_loses_sound_and_nothing_else() {
     let ring = MonitorRing::new(8);
     assert!(ring.is_empty() && ring.pop().is_none());

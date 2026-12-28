@@ -456,6 +456,18 @@ its tests hand the app scripted devices. What an agent can drive anywhere:
 - `options.recordAudio`, `tools.recordAudio` (arms everything and plays), `transport.cancelRecording`.
 - `playlist.armTrack {track, on?}`: takes land on that track, named after it; `inspect` shows it as
   `options.record_track`.
+- `playlist.trackInput {track | insert, channel, stereo?}`: the input of the sound card that track records,
+  counted from 0 (`null`: the preferences'). The mixer track it is linked to has the same one. While
+  the track is armed, the live input is heard through that mixer track, its effects and fader.
+- `mixer.monitor {insert, mode}`: when that mixer track's input is heard through it: `off` (it is still
+  recorded and metered), `armed` (as it starts) or `on` (armed or not). Several tracks can be `on` at
+  once, each with its own input, and the track's own sound goes on whatever it says.
+- `mixer.record {insert, point}`: where what the armed mixer track records is taken from: `external` (the
+  input alone), `mixer` (with what plays into the track, before its effects), `effects`, `eq` (after them),
+  `level` (after level and pan, muted or not), `track` (what leaves it) or `null` (`external`, or `eq` for a
+  track with no input). At any point but `external` its input passes through the track whatever
+  `mixer.monitor` says, and the take's clip plays into the master. `playlist.trackInput {insert, none: true}`
+  takes the input away: the track then records its own sound.
 - `options.punch`, `options.loopRecord`: punch to the time selection (`playlist.selectTime`) or the
   loop region, and a take per pass of the loop. `playlist.useTake {clip, step?}` and
   `playlist.deleteOtherTakes {clip}` choose among the passes.

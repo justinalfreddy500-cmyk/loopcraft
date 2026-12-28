@@ -174,7 +174,7 @@ pub const CORE: &[Command] = &[
         Ok(json!({"cents": s.project.master_pitch}))
     }),
     cmd("transport.mode", "Pattern / song mode", "", "L", "mode? (song|pattern; toggles when omitted)", transport_mode),
-    cmd("channel.add", "Add channel", "", "", "kind? (plugin id), name?, sample? (path), at? (the row it takes; the end when omitted)", channel_add),
+    cmd("channel.add", "Add channel", "", "", "kind? (plugin id), name?, sample? (path), drum? (with kind drum-synth: Kick, Snare, Clap, Closed Hat, Open Hat, Tom, Rimshot, Cowbell or Cymbal, on a free mixer track), at? (the row it takes; the end when omitted)", channel_add),
     cmd("channel.remove", "Delete channel", "", "Alt+Delete", MANY, |s, p| each(s, p, true, channel_remove)),
     cmd("channel.clone", "Clone channel", "", "Alt+C", MANY, |s, p| each(s, p, true, channel_clone)),
     cmd("channel.move", "Move channel", "", "", "channel?, to", channel_move),
@@ -272,7 +272,7 @@ pub const CORE: &[Command] = &[
         "Change clip",
         "",
         "",
-        "clip, track?, start?, len?, offset?, muted?, pattern?, preserveTrim? (keep offset and length instead of using the full replacement pattern); or clips (indexes) and dlen (ticks, the change of length), least? (ticks, the shortest a shortening leaves)",
+        "clip, track?, start?, len?, offset?, muted?, channel? (an audio clip: the sampler channel it plays instead), pattern?, preserveTrim? (keep offset and length instead of using the full replacement pattern); or clips (indexes) and dlen (ticks, the change of length), least? (ticks, the shortest a shortening leaves)",
         playlist_set_clip,
     ),
     cmd("playlist.removeClip", "Delete clip", "", "", "clip", playlist_remove_clip),
@@ -318,7 +318,7 @@ pub const CORE: &[Command] = &[
         "Mixer track settings",
         "",
         "",
-        "insert?, inserts? (more tracks set alike, as one step), name?, volume? (0–2, 1 = 0 dB), pan?, invert? (reverse polarity), swap? (exchange left and right), width? (stereo width 0–2: 0 = mono, 1 = as it comes), muted?, solo?, color?",
+        "insert?, inserts? (more tracks set alike, as one step), name?, volume? (0–2, 1 = 0 dB), pan?, invert? (reverse polarity), swap? (exchange left and right), width? (stereo width 0–2: 0 = mono, 1 = as it comes), delay_ms? (0–500: how late the track plays; or delay_samples? at the song's rate, or delay_beats? at its tempo), effects? (false passes the sound by all of the track's effects), muted?, solo?, color?",
         mixer_set,
     ),
     cmd(
@@ -586,7 +586,7 @@ fn file_save(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn project_bytes(s: &mut Session) -> Result<Vec<u8>> {
     crate::hosting::store_states(s);
-    serde_json::to_vec_pretty(&*s.project).map_err(|e| Error::Io(e.to_string()))
+    serde_json::to_vec_pretty(&s.filed()).map_err(|e| Error::Io(e.to_string()))
 }
 
 fn finish_save(s: &mut Session, path: String, mut out: Value) -> Value {
@@ -681,7 +681,13 @@ fn channel_add(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(sample) = text(p, "sample") {
         plugin.sample = sample.to_string();
     }
-    let name = text(p, "name").unwrap_or(kind.label()).chars().take(64).collect();
+    // One drum of the Drum Synth, by its name: a channel of its own name, on a mixer track of its own.
+    let drum = match text(p, "drum").filter(|_| kind == PluginKind::DrumSynth) {
+        Some(drum) => Some(set_drum(&mut plugin, drum)?),
+        None => None,
+    };
+    let named = drum.map(|label| unused_name(&s.project, label));
+    let name = text(p, "name").or(named.as_deref()).unwrap_or(kind.label()).chars().take(64).collect();
     let group = shown_group(s);
     let was = channel_ids(s);
     let end = s.edit().add_channel(Channel { name, plugin, group, ..Channel::default() }).ok_or_else(rack_full)?;
@@ -692,8 +698,31 @@ fn channel_add(s: &mut Session, p: &Value) -> Result<Value> {
     }
     s.edit().follow_channels(&was);
     s.channel = i;
+    if drum.is_some() {
+        // With every mixer track in use it plays on the master, as any new channel does.
+        let _ = crate::bounce::sub(s, "channel.routeToFree", &json!({"channel": i}));
+    }
     let warnings = s.load_samples();
     Ok(json!({"channel": i, "id": s.project.channels.get(i).map(|c| c.id), "warnings": warnings}))
+}
+
+/// The drums the Drum Synth plays, by name.
+pub fn drums() -> &'static [&'static str] {
+    PluginKind::DrumSynth.params().get(loopcraft_project::drum::KIND).map_or(&[], |kind| kind.choices)
+}
+
+/// Sets a Drum Synth to the drum of that name, and answers with the name as the synth has it.
+fn set_drum(plugin: &mut Plugin, drum: &str) -> Result<&'static str> {
+    let found = drums().iter().enumerate().find(|(_, name)| name.eq_ignore_ascii_case(drum));
+    let (n, name) = found.ok_or_else(|| Error::BadParam(format!("drum '{drum}' is not one of {}", drums().join(", "))))?;
+    plugin.set(loopcraft_project::drum::KIND, n as f32);
+    Ok(name)
+}
+
+/// label, or with a number after it where a channel has that name.
+fn unused_name(project: &Project, label: &str) -> String {
+    let taken = |name: &str| project.channels.iter().any(|c| c.name.eq_ignore_ascii_case(name));
+    std::iter::once(label.to_string()).chain((2..=999).map(|n| format!("{label} {n}"))).find(|name| !taken(name)).unwrap_or_else(|| label.to_string())
 }
 
 fn channel_remove(s: &mut Session, p: &Value) -> Result<Value> {
@@ -1083,6 +1112,14 @@ fn playlist_set_clip(s: &mut Session, p: &Value) -> Result<Value> {
             clip.offset = 0;
             clip.len = s.project.pattern_len(pattern).clamp(1, MAX_TICK);
         }
+    } else if let Some(value) = p.get("channel") {
+        // An audio clip plays another audio channel: its place, length and fades stay.
+        let at = whole_valued(value).ok_or_else(|| Error::BadParam("'channel' must be a non-negative integer".into()))?;
+        let ch = s.project.channels.get(at).ok_or_else(|| missing("channel", at))?;
+        if !matches!(clip.source, ClipSource::Audio { .. }) || clip.audio.frozen != 0 || ch.plugin.kind != PluginKind::Sampler {
+            return Err(Error::BadParam(format!("clip {i} must be an unfrozen audio clip, and channel {at} a sampler")));
+        }
+        clip.source = ClipSource::Audio { channel: ch.id };
     } else if p.get("preserveTrim").is_some() {
         return Err(Error::BadParam("'preserveTrim' requires a pattern".into()));
     }
@@ -1118,7 +1155,10 @@ fn playlist_set_clip(s: &mut Session, p: &Value) -> Result<Value> {
 /// `dlen`, and a shortening stops at `least` (1 when omitted), or at the clip's own length when it
 /// is already shorter. One command for every clip, so one undo step.
 fn set_clip_lengths(s: &mut Session, p: &Value) -> Result<Value> {
-    let list = crate::arrange::clip_list(s, p)?;
+    let mut list = crate::arrange::clip_list(s, p)?;
+    // The pieces of several takes lie end to end: only the one named changes its length.
+    let named = |i: &usize| p["clips"].as_array().is_some_and(|named| named.iter().any(|n| n.as_u64() == Some(*i as u64)));
+    list.retain(|i| named(i) || crate::takes::stack_of(&s.project, *i).is_none_or(|stack| !stack.comped));
     let (by, least) = (delta(p, "dlen"), i64::from(tick(p, "least").unwrap_or(1).max(1)));
     let clips = &mut s.edit().clips;
     for i in list {
@@ -1136,6 +1176,7 @@ fn playlist_remove_clip(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(missing("clip", i));
     }
     clips.remove(i);
+    crate::takes::tidy(s.edit());
     Ok(Value::Null)
 }
 
@@ -1164,6 +1205,7 @@ fn playlist_track(s: &mut Session, p: &Value) -> Result<Value> {
     let (at, own) = (*insert, *color);
     if let Some(at) = at {
         if link.is_some() {
+            crate::recording::share_input(s.edit(), i);
             crate::colorlink::join(s.edit(), at, own);
         }
         if p.get("color").is_some() {
@@ -1239,6 +1281,11 @@ fn insert_list(s: &Session, p: &Value) -> Result<Vec<usize>> {
 }
 
 fn mixer_set(s: &mut Session, p: &Value) -> Result<Value> {
+    // How late the tracks play may be said in the song's samples or beats too.
+    let rate = f64::from(s.with_renderer(|r| r.sample_rate()));
+    let tempo = f64::from(s.project.tempo);
+    let late = num(p, "delay_samples").map(|n| n * 1000.0 / rate.max(1.0)).or(num(p, "delay_beats").map(|n| n * 60_000.0 / tempo.max(1.0)));
+    let late = late.filter(|ms| ms.is_finite());
     // Several tracks in one command: the renderer takes them all at once, and undo restores them together.
     for i in insert_list(s, p)? {
         let ins = insert_mut(s, &json!({"insert": i}))?;
@@ -1251,6 +1298,9 @@ fn mixer_set(s: &mut Session, p: &Value) -> Result<Value> {
             set_f32(p, key, band, -most, most);
         }
         set_f32(p, "delay_ms", &mut ins.delay_ms, 0.0, loopcraft_project::MAX_TRACK_DELAY_MS);
+        if let Some(ms) = late {
+            ins.delay_ms = ms.clamp(0.0, f64::from(loopcraft_project::MAX_TRACK_DELAY_MS)) as f32;
+        }
         if let Some(solo) = flag(p, "solo")? {
             ins.solo = solo;
         }
@@ -1259,6 +1309,9 @@ fn mixer_set(s: &mut Session, p: &Value) -> Result<Value> {
         }
         if let Some(swap) = flag(p, "swap")? {
             ins.swap = swap;
+        }
+        if let Some(on) = flag(p, "effects")? {
+            ins.bypass = !on;
         }
         if p.get("color").is_some() {
             let color = ins.color;
@@ -1883,6 +1936,18 @@ mod tests {
     /// The playlist's Lengthen and Shorten keys: one command changes every taken clip's length, a
     /// shortening stops at a cell (or at a clip already shorter than one), and the press is one
     /// undo step however many clips it changed.
+    #[test]
+    fn a_drum_by_name_is_a_channel_of_its_own_name_on_a_free_mixer_track() {
+        let mut s = Session::default();
+        let mut add = |drum: &str| s.execute("channel.add", &json!({"kind": "drum-synth", "drum": drum})).map(|out| out["channel"].as_u64().unwrap() as usize);
+        let (kick, tom) = (add("Kick").unwrap(), add("tom").unwrap());
+        assert!(add("Gong").is_err());
+        let made = |i: usize| s.project.channels.get(i).map(|c| (c.name.as_str(), c.insert, c.plugin.get(loopcraft_project::drum::KIND))).unwrap();
+        assert_eq!((made(kick), made(tom)), (("Kick 2", 5, 0.0), ("Tom", 6, 5.0)), "the template's own four keep tracks 1 to 4");
+        assert_eq!(s.project.mixer[5].name, "Kick 2");
+        assert_eq!(drums().len(), 9);
+    }
+
     #[test]
     fn a_length_change_of_several_clips_is_one_step() {
         let mut s = Session::default();

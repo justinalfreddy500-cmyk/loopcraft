@@ -40,8 +40,11 @@ pub struct State {
     pub focus: Focus,
     /// The playlist track that is armed for recording: audio takes go to it.
     /// shortcut: a place, not the track itself: inserting, deleting or moving a track above it
-    /// leaves the light where it was. Follow the track if arming is ever kept with the project.
+    /// leaves the light where it was. The project's file holds it too ([`loopcraft_project::Project::armed`]).
     pub armed: Option<usize>,
+    /// The playlist track whose takes are shown under it ([`crate::takes`]): a place, as `armed` is.
+    #[serde(skip)]
+    pub takes: Option<usize>,
     /// What clips snap to here; `None` follows the toolbar's snap ([`crate::View::snap`]).
     pub snap: Option<crate::views::Snap>,
 }
@@ -524,7 +527,7 @@ fn ripple(project: &mut Project, from: Tick, to: Tick, gap: Tick, whole: bool) -
     // A jump goes where what it went to went, and from what is gone to where it was.
     project.markers.iter_mut().filter(|m| m.kind == MarkerKind::Jump && m.to >= from).for_each(|m| m.to = if m.to >= to { land(m.to) } else { from });
     // A change of time signature that the move took off its bar line goes on to the next.
-    project.settle_signatures();
+    project.settle_every_signature();
     split
 }
 
@@ -664,12 +667,12 @@ fn select_clips_in_time(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(select_clips(s, clips))
 }
 
-/// Later clips are drawn above earlier clips on their track. Hidden freeze originals occupy no layer.
+/// Later clips are drawn above earlier clips on their track. Hidden clips occupy no layer.
 fn select_excess(s: &mut Session, exact: bool) -> Value {
     let clips = &s.project.clips;
     let mut selected = Vec::new();
-    for (i, clip) in clips.iter().enumerate().filter(|(_, clip)| !clip.frozen_original()) {
-        let mut lower = clips[..i].iter().filter(|lower| lower.track == clip.track && !lower.frozen_original());
+    for (i, clip) in clips.iter().enumerate().filter(|(_, clip)| !clip.hidden()) {
+        let mut lower = clips[..i].iter().filter(|lower| lower.track == clip.track && !lower.hidden());
         if lower.any(|lower| if exact { (lower.start, lower.len) == (clip.start, clip.len) } else { lower.start < clip.end() && clip.start < lower.end() }) {
             selected.push(i);
         }
@@ -720,6 +723,7 @@ const MOVE_TRACK: &str = "Move track";
 fn retrack(s: &mut Session, to: impl Fn(usize) -> Option<usize>) {
     s.edit().clips.retain_mut(|clip| to(clip.track).map(|track| clip.track = track).is_some());
     s.view.arrange.armed = s.view.arrange.armed.and_then(&to);
+    s.view.arrange.takes = s.view.arrange.takes.and_then(&to);
     s.track_edits = s.track_edits.wrapping_add(1);
 }
 
@@ -986,6 +990,7 @@ fn remove_clips(s: &mut Session, p: &Value) -> Result<Value> {
         at += 1;
         list.binary_search(&(at - 1)).is_err()
     });
+    crate::takes::tidy(s.edit());
     Ok(json!({"removed": list.len()}))
 }
 
@@ -1008,7 +1013,9 @@ fn duplicate_clips(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// Mutes or unmutes a group of clips; with no `muted`, unmutes when all are muted, else mutes.
 fn mute_clips(s: &mut Session, p: &Value) -> Result<Value> {
-    let list = clips_for_edit(s, p, flag(p, "alone")?.unwrap_or(false))?;
+    let mut list = clips_for_edit(s, p, flag(p, "alone")?.unwrap_or(false))?;
+    // The takes behind a clip are silent whatever it is.
+    list.retain(|i| s.project.clips.get(*i).is_some_and(|c| !c.audio.take));
     let all = list.iter().all(|i| s.project.clips.get(*i).is_some_and(|c| c.muted));
     let muted = flag(p, "muted")?.unwrap_or(!all);
     let clips = &mut s.edit().clips;
@@ -1179,7 +1186,7 @@ fn place_marker(project: &mut Project, mut marker: Marker, p: &Value, opening: b
         project.markers.push(marker);
         project.markers.sort_by_key(|m| m.tick);
     }
-    project.settle_signatures();
+    project.settle_every_signature();
     // The sorts are stable, so the marker pushed last is the last of its sort on its tick (a
     // signature marker may have settled onto it since).
     Ok(project.markers.iter().rposition(|m| m.tick == at && (m.kind == MarkerKind::Signature) == signature))
@@ -1271,7 +1278,7 @@ fn signature_time(s: &mut Session, p: &Value) -> Result<Value> {
         project.markers.push(Marker::signature(end, before.beats, before.unit));
     }
     let marker_count = project.markers.len();
-    project.settle_signatures();
+    project.settle_every_signature();
     if project.markers.len() < marker_count {
         return Err(Error::BadParam("the selected signature would merge later signature changes onto one bar line".into()));
     }
@@ -1358,7 +1365,7 @@ fn marker_remove(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(missing("marker", i));
     }
     project.markers.remove(i);
-    project.settle_signatures();
+    project.settle_every_signature();
     Ok(Value::Null)
 }
 
@@ -1470,7 +1477,7 @@ fn project_settings(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if let Some(beats) = num(p, "beats_per_bar") {
         project.beats_per_bar = beats.clamp(1.0, 32.0) as u32;
-        project.settle_signatures();
+        project.settle_every_signature();
     }
     Ok(json!({"title": project.title, "beats_per_bar": project.beats_per_bar}))
 }

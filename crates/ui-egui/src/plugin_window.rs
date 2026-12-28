@@ -41,6 +41,8 @@ pub(crate) enum Act {
     ShowPresetName,
     Rename,
     Detach,
+    /// Sends mixer track `from` to the sidechain of the plugin's own track, or stops sending it.
+    Sidechain { from: usize, on: bool },
 }
 
 /// Rows in the making; a row's id is one more than its place among the things rows do.
@@ -202,8 +204,15 @@ pub(crate) fn menu_for(app: &LoopcraftApp, target: PluginTarget) -> (Vec<MenuEnt
     out.push(opens("Browse parameters", params));
 
     out.push(line());
+    out.push(greyed("Sidechain"));
+    out.push(sidechain(app, &project, place, plug, &mut rows));
+
+    out.push(line());
     out.push(greyed("CPU"));
-    out.push(checked(greyed("Allow threaded processing"), true));
+    out.push(match hosted {
+        Some(h) => checked(rows.item("Allow threaded processing", Act::Exec("plugin.threaded", with(address(place), "on", json!(h.serial)))), !h.serial),
+        None => checked(greyed("Allow threaded processing"), true),
+    });
     out.push(match place {
         Place::Effect(insert, slot) => {
             let on = project.mixer.get(insert).and_then(|m| m.effects.get(slot)).is_some_and(|e| e.smart_disable);
@@ -238,6 +247,41 @@ pub(crate) fn menu_for(app: &LoopcraftApp, target: PluginTarget) -> (Vec<MenuEnt
     out.push(checked(rows.item("Detached", Act::Detach), detached));
     out.push(greyed("Help"));
     (out, rows.acts)
+}
+
+/// The effects of LoopCraft's own that listen to the sidechain of their mixer track.
+const KEYED: [PluginKind; 3] = [PluginKind::Compressor, PluginKind::Gate, PluginKind::Vocoder];
+
+/// The row that says which mixer tracks key the plugin: every track there is, ticked while it is
+/// sent to the sidechain of the plugin's own.
+fn sidechain(app: &LoopcraftApp, project: &loopcraft_project::Project, place: Place, plug: &loopcraft_project::Plugin, rows: &mut Rows) -> MenuEntry {
+    let Place::Effect(to, _) = place else { return greyed("Sidechain input: only for effects") };
+    if to == 0 {
+        return greyed("Sidechain input: not on the master");
+    }
+    let takes = match plug.hosted.as_deref() {
+        Some(h) => app.session.with_renderer(|r| r.hosts()).takes_key(h.uid),
+        None => KEYED.contains(&plug.kind),
+    };
+    if !takes {
+        return greyed("Sidechain input: this plugin has none");
+    }
+    let mut from = Vec::new();
+    for (i, insert) in project.mixer.iter().enumerate().skip(1).filter(|(i, _)| *i != to) {
+        let keys = insert.sends.iter().any(|send| send.to == to && send.sidechain);
+        let name = mixer::insert_name(&app.session, i);
+        // A track without a name of its own says what plays into it.
+        let plays: Vec<&str> = project.channels.iter().filter(|c| c.insert == i).map(|c| c.name.as_str()).take(3).collect();
+        let label = match (insert.name.is_empty(), plays.is_empty()) {
+            (false, _) => format!("{i}  {name}"),
+            (true, true) => name,
+            (true, false) => format!("{name} ({})", plays.join(", ")),
+        };
+        let mut row = checked(rows.item(label, Act::Sidechain { from: i, on: !keys }), keys);
+        row.enabled = keys || !loopcraft_engine::reaches(project, to, i);
+        from.push(row);
+    }
+    opens("Sidechain input", from)
 }
 
 /// Draws `entries` as rows of a menu of LoopCraft's own; `picked` is the id of the one clicked.
@@ -402,6 +446,21 @@ pub(crate) fn run(app: &mut LoopcraftApp, target: PluginTarget, act: Act) {
                 && !app.hosted_windows.unnamed.remove(&uid)
             {
                 app.hosted_windows.unnamed.insert(uid);
+            }
+        }
+        Act::Sidechain { from, on } => {
+            let Place::Effect(to, _) = place else { return };
+            if !on {
+                app.exec("mixer.send", json!({"insert": from, "to": to, "level": 0}));
+                return;
+            }
+            app.exec("mixer.sidechain", json!({"insert": from, "to": to, "on": true}));
+            // One of our own is told to listen to it too; an installed one is told in its own window.
+            if let Some(at) = plug.kind.params().iter().position(|desc| desc.id == "detector")
+                && plug.get(at) < 0.5
+            {
+                let (command, here) = plugin::param_command(place);
+                app.exec(command, with(with(here, "param", json!("detector")), "value", json!(1.0)));
             }
         }
         Act::Detach => match uid {

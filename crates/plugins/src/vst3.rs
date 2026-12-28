@@ -11,29 +11,31 @@
 //! and controller talk through the host (`IHostApplication::createInstance`): most do not.
 
 use std::cell::{Cell, RefCell};
-use std::ffi::c_void;
+use std::collections::HashMap;
+use std::ffi::{CStr, CString, c_char, c_void};
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::sync::{Arc, Mutex, PoisonError, TryLockError, Weak};
 use std::time::{Duration, Instant};
 
-use loopcraft_audio::hosted::{Change, Note, Param, Plugin as Played, Saver, Touch, Transport};
+use loopcraft_audio::hosted::{Change, KeySwitch, Note, Param, Plugin as Played, Saver, Touch, Transport};
 use vst3::Steinberg::Linux::{FileDescriptor, IEventHandler, IEventHandlerTrait, IRunLoop, IRunLoopTrait, ITimerHandler, ITimerHandlerTrait, TimerInterval};
 use vst3::Steinberg::Vst::{
     AudioBusBuffers, AudioBusBuffers__type0, BusDirections_, BusInfo, Chord, Event, Event_, Event__type0, FrameRate, IAudioProcessor, IAudioProcessorTrait,
-    IComponent, IComponentHandler, IComponentHandlerTrait, IComponentTrait, IConnectionPoint, IConnectionPointTrait, IEditController, IEditControllerTrait,
-    IEventList, IEventListTrait, IHostApplication, IHostApplicationTrait, IParamValueQueue, IParamValueQueueTrait, IParameterChanges, IParameterChangesTrait,
+    IComponent, IComponentHandler, IComponentHandler2, IComponentHandler2Trait, IComponentHandlerTrait, IComponentTrait, IConnectionPoint, IConnectionPointTrait, IEditController, IEditControllerTrait,
+    IEventList, IEventListTrait, IAttributeList, IAttributeListTrait, IHostApplication, IHostApplicationTrait, IMessage, IMessageTrait, IParamValueQueue, IParamValueQueueTrait, IParameterChanges, IParameterChangesTrait,
     MediaTypes_, NoteOffEvent, NoteOnEvent, ParamID, ParamValue, ParameterInfo, ParameterInfo_, PolyPressureEvent, ProcessContext, ProcessContext_,
-    ProcessData, ProcessModes_, ProcessSetup, SpeakerArr, SpeakerArrangement, String128, SymbolicSampleSizes_, ViewType,
+    ControllerNumbers_, IMidiMapping, IMidiMappingTrait, IPlugInterfaceSupport, IPlugInterfaceSupportTrait, ProcessData, ProcessModes_, ProcessSetup, RestartFlags_, SpeakerArr, SpeakerArrangement, String128, SymbolicSampleSizes_, TChar, ViewType,
 };
 use vst3::Steinberg::{
     FIDString, FUnknown, IBStream, IBStream_, IBStreamTrait, IPlugFrame, IPlugFrameTrait, IPlugView, IPlugViewTrait, IPluginBaseTrait, IPluginFactory,
-    IPluginFactory2, IPluginFactory2Trait, IPluginFactoryTrait, PClassInfo, PClassInfo2, TUID, ViewRect, int32, int64, kInvalidArgument, kNotImplemented,
-    kPlatformTypeHWND, kPlatformTypeX11EmbedWindowID, kResultFalse, kResultOk, kResultTrue, tresult,
+    IPluginFactory2, IPluginFactory2Trait, IPluginFactory3, IPluginFactory3Trait, IPluginFactoryTrait, PClassInfo, PClassInfo2, TUID, ViewRect, int32, int64, kInvalidArgument, kNotImplemented,
+    TBool, kPlatformTypeHWND, kPlatformTypeX11EmbedWindowID, kResultFalse, kResultOk, kResultTrue, tresult,
 };
 use vst3::{Class, ComPtr, ComRef, ComWrapper, Interface};
 
+use crate::key::Key;
 use crate::{guard, main_thread};
 
 /// An audio class a bundle offers.
@@ -58,6 +60,8 @@ pub struct Module {
     /// The bundle's binary, closed last; `None` for a module that is part of this program (a test's).
     library: Option<Box<dyn Binary>>,
     crashed: AtomicU32,
+    /// The host its factory was told of, which it may ask at any time.
+    _host: ComWrapper<Host>,
 }
 
 /// A bundle's binary as it is loaded: told it is let go by [`Binary::exit`], closed as it is dropped.
@@ -85,6 +89,18 @@ unsafe impl Send for Module {}
 unsafe impl Sync for Module {}
 
 static MODULES: Mutex<Vec<(PathBuf, Weak<Module>)>> = Mutex::new(Vec::new());
+
+/// The bundles a copy was ever made from, kept loaded until the program ends. Closing a library
+/// runs its unloading code under the system's loader lock: one that lets its graphics device go
+/// there waits for the driver's threads, which wait for that lock, and the interface never comes back.
+static KEPT: Mutex<Vec<Arc<Module>>> = Mutex::new(Vec::new());
+
+pub(crate) fn keep(module: &Arc<Module>) {
+    let mut kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
+    if module.library.is_some() && !kept.iter().any(|held| Arc::ptr_eq(held, module)) {
+        kept.push(module.clone());
+    }
+}
 
 /// A C character as its byte. `c_char` is `i8` on some targets and `u8` on others, so this
 /// reinterprets the bits instead of casting (where it is `u8` already, a cast is a needless one).
@@ -167,6 +183,11 @@ impl Module {
     /// The audio classes `factory` offers, as the bundle at `path` whose binary is `library`.
     pub fn with_factory(factory: ComPtr<IPluginFactory>, path: &Path, library: Option<Box<dyn Binary>>) -> Result<Arc<Module>, String> {
         let second = factory.cast::<IPluginFactory2>();
+        let host = ComWrapper::new(Host);
+        if let (Some(third), Some(context)) = (factory.cast::<IPluginFactory3>(), host.as_com_ref::<IHostApplication>()) {
+            // SAFETY: the factory is told its host, which the module keeps for as long as it lives.
+            unsafe { third.setHostContext(context.as_ptr().cast::<FUnknown>()) };
+        }
         // SAFETY: the factory's own listing, with plain structs it fills.
         let plugins = unsafe {
             let count = factory.countClasses().clamp(0, 1024);
@@ -198,7 +219,7 @@ impl Module {
                 })
                 .collect()
         };
-        Ok(Arc::new(Module { factory: Some(factory), path: path.to_path_buf(), plugins, library, crashed: AtomicU32::new(0) }))
+        Ok(Arc::new(Module { factory: Some(factory), path: path.to_path_buf(), plugins, library, crashed: AtomicU32::new(0), _host: host }))
     }
 
     /// An object of class `cid` from the factory, as interface `I`.
@@ -297,7 +318,17 @@ thread_local! {
 struct Host;
 
 impl Class for Host {
-    type Interfaces = (IHostApplication,);
+    type Interfaces = (IHostApplication, IPlugInterfaceSupport);
+}
+
+/// What of a plugin's this host makes use of, for one that asks before it offers it.
+impl IPlugInterfaceSupportTrait for Host {
+    unsafe fn isPlugInterfaceSupported(&self, iid: *const TUID) -> tresult {
+        // SAFETY: the plugin hands an interface's id.
+        let Some(iid) = (unsafe { iid.as_ref() }) else { return kInvalidArgument };
+        let used = [IComponent::IID, IAudioProcessor::IID, IEditController::IID, IConnectionPoint::IID, IMidiMapping::IID];
+        if used.contains(&iid.map(byte)) { kResultTrue } else { kResultFalse }
+    }
 }
 
 impl IHostApplicationTrait for Host {
@@ -311,29 +342,223 @@ impl IHostApplicationTrait for Host {
         kResultOk
     }
 
-    unsafe fn createInstance(&self, _cid: *mut TUID, _iid: *mut TUID, obj: *mut *mut c_void) -> tresult {
+    /// The messages a processor and its controller talk in, and their attribute lists: the host
+    /// makes them. A plugin that is refused one may not look, and takes the app down with it.
+    unsafe fn createInstance(&self, cid: *mut TUID, _iid: *mut TUID, obj: *mut *mut c_void) -> tresult {
         // SAFETY: the plugin hands where to put the object.
-        if let Some(obj) = unsafe { obj.as_mut() } {
-            *obj = ptr::null_mut();
+        let Some(obj) = (unsafe { obj.as_mut() }) else { return kInvalidArgument };
+        *obj = ptr::null_mut();
+        // SAFETY: a class id is 16 bytes.
+        let Some(cid) = (unsafe { cid.cast::<[u8; 16]>().as_ref() }) else { return kInvalidArgument };
+        let made = if cid[..] == IMessage::IID[..] {
+            ComWrapper::new(Message::new()).to_com_ptr::<IMessage>().map(|p| p.into_raw().cast::<c_void>())
+        } else if cid[..] == IAttributeList::IID[..] {
+            ComWrapper::new(Attributes::default()).to_com_ptr::<IAttributeList>().map(|p| p.into_raw().cast::<c_void>())
+        } else {
+            None
+        };
+        match made {
+            // The plugin takes over the one reference.
+            Some(made) => {
+                *obj = made;
+                kResultOk
+            }
+            None => kNotImplemented,
         }
-        kNotImplemented
+    }
+}
+
+/// One value of an attribute list.
+enum Attribute {
+    Int(i64),
+    Float(f64),
+    Text(Vec<TChar>),
+    Binary(Box<[u8]>),
+}
+
+/// The attributes of a message, by name.
+#[derive(Default)]
+struct Attributes(Mutex<HashMap<Vec<u8>, Attribute>>);
+
+impl Class for Attributes {
+    type Interfaces = (IAttributeList,);
+}
+
+/// The bytes of a name a plugin hands over.
+///
+/// # Safety
+/// `name` is null or a C string.
+unsafe fn name_of(name: *const c_char) -> Option<Vec<u8>> {
+    // SAFETY: the caller's promise.
+    (!name.is_null()).then(|| unsafe { CStr::from_ptr(name) }.to_bytes().to_vec())
+}
+
+impl Attributes {
+    unsafe fn set(&self, id: *const c_char, value: Attribute) -> tresult {
+        // SAFETY: the plugin names its attribute with a C string.
+        let Some(id) = (unsafe { name_of(id) }) else { return kInvalidArgument };
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).insert(id, value);
+        kResultOk
+    }
+
+    unsafe fn get(&self, id: *const c_char, read: impl FnOnce(&Attribute) -> bool) -> tresult {
+        // SAFETY: as above.
+        let Some(id) = (unsafe { name_of(id) }) else { return kInvalidArgument };
+        if self.0.lock().unwrap_or_else(PoisonError::into_inner).get(&id).is_some_and(read) { kResultOk } else { kResultFalse }
+    }
+}
+
+impl IAttributeListTrait for Attributes {
+    unsafe fn setInt(&self, id: *const c_char, value: i64) -> tresult {
+        // SAFETY: the plugin's own name.
+        unsafe { self.set(id, Attribute::Int(value)) }
+    }
+
+    unsafe fn getInt(&self, id: *const c_char, value: *mut i64) -> tresult {
+        // SAFETY: the plugin's own name, and room for the answer.
+        unsafe {
+            self.get(id, |held| match (held, value.as_mut()) {
+                (Attribute::Int(held), Some(value)) => {
+                    *value = *held;
+                    true
+                }
+                _ => false,
+            })
+        }
+    }
+
+    unsafe fn setFloat(&self, id: *const c_char, value: f64) -> tresult {
+        // SAFETY: the plugin's own name.
+        unsafe { self.set(id, Attribute::Float(value)) }
+    }
+
+    unsafe fn getFloat(&self, id: *const c_char, value: *mut f64) -> tresult {
+        // SAFETY: the plugin's own name, and room for the answer.
+        unsafe {
+            self.get(id, |held| match (held, value.as_mut()) {
+                (Attribute::Float(held), Some(value)) => {
+                    *value = *held;
+                    true
+                }
+                _ => false,
+            })
+        }
+    }
+
+    unsafe fn setString(&self, id: *const c_char, string: *const TChar) -> tresult {
+        if string.is_null() {
+            return kInvalidArgument;
+        }
+        let mut text = Vec::new();
+        // SAFETY: the plugin hands a string ended by a zero; a runaway one is cut.
+        unsafe {
+            while text.len() < 65_536 && *string.add(text.len()) != 0 {
+                text.push(*string.add(text.len()));
+            }
+            self.set(id, Attribute::Text(text))
+        }
+    }
+
+    unsafe fn getString(&self, id: *const c_char, string: *mut TChar, size: u32) -> tresult {
+        // (`size` is in bytes.)
+        let room = size as usize / size_of::<TChar>();
+        // SAFETY: the plugin's own name, and `room` units for the answer and its zero.
+        unsafe {
+            self.get(id, |held| match held {
+                Attribute::Text(held) if !string.is_null() && room > 0 => {
+                    let n = held.len().min(room - 1);
+                    ptr::copy_nonoverlapping(held.as_ptr(), string, n);
+                    *string.add(n) = 0;
+                    true
+                }
+                _ => false,
+            })
+        }
+    }
+
+    unsafe fn setBinary(&self, id: *const c_char, data: *const c_void, size: u32) -> tresult {
+        if data.is_null() && size != 0 {
+            return kInvalidArgument;
+        }
+        // SAFETY: the plugin hands `size` bytes, copied here.
+        unsafe {
+            let held = if size == 0 { Box::default() } else { std::slice::from_raw_parts(data.cast::<u8>(), size as usize).into() };
+            self.set(id, Attribute::Binary(held))
+        }
+    }
+
+    unsafe fn getBinary(&self, id: *const c_char, data: *mut *const c_void, size: *mut u32) -> tresult {
+        // SAFETY: the plugin's own name, and room for the answer, which stays put until the
+        // attribute is set again or the list is gone.
+        unsafe {
+            self.get(id, |held| match (held, data.as_mut(), size.as_mut()) {
+                (Attribute::Binary(held), Some(data), Some(size)) => {
+                    *data = held.as_ptr().cast();
+                    *size = held.len() as u32;
+                    true
+                }
+                _ => false,
+            })
+        }
+    }
+}
+
+/// A message between a processor and its controller.
+struct Message {
+    id: Mutex<CString>,
+    attributes: ComWrapper<Attributes>,
+}
+
+impl Message {
+    fn new() -> Self {
+        Message { id: Mutex::default(), attributes: ComWrapper::new(Attributes::default()) }
+    }
+}
+
+impl Class for Message {
+    type Interfaces = (IMessage,);
+}
+
+impl IMessageTrait for Message {
+    unsafe fn getMessageID(&self) -> FIDString {
+        self.id.lock().unwrap_or_else(PoisonError::into_inner).as_ptr()
+    }
+
+    unsafe fn setMessageID(&self, id: FIDString) {
+        // SAFETY: the plugin names its message with a C string.
+        let id = unsafe { name_of(id) }.and_then(|id| CString::new(id).ok()).unwrap_or_default();
+        *self.id.lock().unwrap_or_else(PoisonError::into_inner) = id;
+    }
+
+    unsafe fn getAttributes(&self) -> *mut IAttributeList {
+        // (Lent, not given: the message keeps it.)
+        self.attributes.as_com_ref::<IAttributeList>().map_or(ptr::null_mut(), |list| list.as_ptr())
     }
 }
 
 /// What the editor changed, for the next block to hand the component: (parameter, value 0..1).
-type Edits = Arc<Mutex<Vec<(ParamID, ParamValue)>>>;
+pub(crate) type Edits = Arc<Mutex<Vec<(ParamID, ParamValue)>>>;
 
 /// The host's side of a controller: its editor's edits, on their way to the component.
-struct Handler {
-    edits: Edits,
+pub(crate) struct Handler {
+    pub(crate) edits: Edits,
+    /// What it asked the host to look at again ([`RestartFlags_`]), for the main thread's next idle.
+    pub(crate) asked: Arc<AtomicU32>,
+    /// Its controller is being told values that came from the sound: what it answers is no edit.
+    pub(crate) telling: Arc<AtomicBool>,
 }
 
 impl Class for Handler {
-    type Interfaces = (IComponentHandler,);
+    type Interfaces = (IComponentHandler, IComponentHandler2);
 }
 
-/// The most edits held for the next block; past it the oldest are dropped.
-const MAX_EDITS: usize = 512;
+/// The most parameters whose edits are held for the blocks to come: a preset picked in an editor
+/// may set every one the plugin has.
+const MAX_EDITS: usize = 1 << 14;
+/// The most of them handed over in one block; the rest go with the next ones.
+const EDITS_A_BLOCK: usize = 256;
+/// The most parameters changed, or reported as changed, in one block.
+const MAX_CHANGES: usize = 512;
 
 impl IComponentHandlerTrait for Handler {
     unsafe fn beginEdit(&self, _id: ParamID) -> tresult {
@@ -341,6 +566,9 @@ impl IComponentHandlerTrait for Handler {
     }
 
     unsafe fn performEdit(&self, id: ParamID, value: ParamValue) -> tresult {
+        if self.telling.load(Ordering::Acquire) && main_thread::here() {
+            return kResultOk;
+        }
         let mut edits = self.edits.lock().unwrap_or_else(PoisonError::into_inner);
         match edits.iter().position(|(at, _)| *at == id) {
             Some(i) => {
@@ -355,10 +583,37 @@ impl IComponentHandlerTrait for Handler {
     }
 
     unsafe fn endEdit(&self, _id: ParamID) -> tresult {
+        crate::edited();
         kResultOk
     }
 
-    unsafe fn restartComponent(&self, _flags: int32) -> tresult {
+    unsafe fn restartComponent(&self, flags: int32) -> tresult {
+        // Seen to on the main thread, out of this call: it may ask in the middle of any of ours.
+        self.asked.fetch_or(flags.cast_unsigned(), Ordering::AcqRel);
+        crate::wake();
+        kResultOk
+    }
+}
+
+/// What a plugin keeps beside its parameters (the notes of a pitch editor, a drawn curve) changes
+/// with no parameter edit: it says so here.
+impl IComponentHandler2Trait for Handler {
+    unsafe fn setDirty(&self, state: TBool) -> tresult {
+        if state != 0 {
+            crate::edited();
+        }
+        kResultOk
+    }
+
+    unsafe fn requestOpenEditor(&self, _name: FIDString) -> tresult {
+        kNotImplemented
+    }
+
+    unsafe fn startGroupEdit(&self) -> tresult {
+        kResultOk
+    }
+
+    unsafe fn finishGroupEdit(&self) -> tresult {
         kResultOk
     }
 }
@@ -595,7 +850,7 @@ impl Class for Changes {
 
 impl Changes {
     fn new() -> ComWrapper<Changes> {
-        ComWrapper::new(Changes { queues: (0..MAX_EDITS).map(|_| Queue::new()).collect(), count: Cell::new(0) })
+        ComWrapper::new(Changes { queues: (0..MAX_CHANGES).map(|_| Queue::new()).collect(), count: Cell::new(0) })
     }
 
     /// The index of parameter `id`'s queue: the one it has, else the next free one, if any is.
@@ -846,10 +1101,32 @@ pub struct Instance {
     /// Channels of each audio input and output bus; the first of each is the one played.
     ins: Vec<i32>,
     outs: Vec<i32>,
+    /// Which input bus is an effect's sidechain (0: it has none), and whether it is switched on:
+    /// only while something is sent to it, for many plugins listen to it instead of to
+    /// their own sound from the moment it is.
+    key_bus: usize,
+    keyed: AtomicBool,
+    /// Held for a block, and while the buses are switched: a block that finds it held is let past.
+    gate: Mutex<()>,
+    /// It was stopped to switch its buses: the render's thread starts it again.
+    restart: AtomicBool,
     events: bool,
     active: AtomicBool,
     crashed: AtomicU32,
-    latency: AtomicU32,
+    latency: Arc<AtomicU32>,
+    /// What it asked to have looked at again, and what came of the last time it was restarted for it.
+    asked: Arc<AtomicU32>,
+    renewed: Mutex<Renewed>,
+    telling: Arc<AtomicBool>,
+    /// The parameters that changed in the sound (its automation, its meters), for its controller
+    /// to be told on the main thread. Room is made up front: the audio thread fills it.
+    moved: Mutex<Vec<(ParamID, ParamValue)>>,
+    /// The parameters it wants the pitch wheel and channel pressure as; past any id for none.
+    wheels: [AtomicU64; 2],
+    /// It is played into a file, not to be heard.
+    for_file: AtomicBool,
+    /// The rate and the longest block it is set up for.
+    plays_at: (f32, usize),
     editor: Mutex<Option<Editor>>,
     /// Its parameters as its controller described them once set up, by id, and the value (0..1)
     /// each had then.
@@ -857,6 +1134,29 @@ pub struct Instance {
     values: Vec<ParamValue>,
     /// Last: the file's code is unloaded only after every object of it above has been released.
     module: Arc<Module>,
+}
+
+/// When a copy was last restarted because it asked for it, and whether that changed nothing.
+#[derive(Default)]
+struct Renewed {
+    at: Option<Instant>,
+    for_nothing: bool,
+}
+
+/// How long a copy plays before it is restarted again because it asked for it: a knob that changes
+/// how late it is asks at every step it is dragged.
+const BETWEEN: Duration = Duration::from_millis(300);
+
+/// No parameter: past any id.
+const NO_PARAM: u64 = u64::MAX;
+
+/// Notes that parameter `id` is at `value` now, for its controller; no more than there is room for.
+fn note(moved: &mut Vec<(ParamID, ParamValue)>, id: ParamID, value: ParamValue) {
+    if let Some(held) = moved.iter_mut().find(|(at, _)| *at == id) {
+        held.1 = value;
+    } else if moved.len() < moved.capacity() {
+        moved.push((id, value));
+    }
 }
 
 /// The most parameters read of one plugin.
@@ -893,7 +1193,8 @@ impl Instance {
         let cid = from_hex(id).ok_or_else(|| format!("{id} is no VST3 class id"))?;
         let host = ComWrapper::new(Host);
         let edits: Edits = Arc::default();
-        let handler = ComWrapper::new(Handler { edits: edits.clone() });
+        let (asked, telling): (Arc<AtomicU32>, Arc<AtomicBool>) = Default::default();
+        let handler = ComWrapper::new(Handler { edits: edits.clone(), asked: asked.clone(), telling: telling.clone() });
         let context = host.as_com_ref::<IHostApplication>().map_or(ptr::null_mut(), |h| h.as_ptr().cast::<FUnknown>());
         let component = module.create::<IComponent>(&cid).ok_or_else(|| format!("{} has no plugin {name}", module.path.display()))?;
         let stopped = |code| {
@@ -931,10 +1232,21 @@ impl Instance {
             name,
             ins: Vec::new(),
             outs: Vec::new(),
+            key_bus: 0,
+            keyed: AtomicBool::new(false),
+            gate: Mutex::new(()),
+            restart: AtomicBool::new(false),
             events: false,
             active: AtomicBool::new(false),
             crashed: AtomicU32::new(0),
-            latency: AtomicU32::new(0),
+            latency: Arc::default(),
+            asked,
+            renewed: Mutex::default(),
+            telling,
+            moved: Mutex::new(Vec::with_capacity(MAX_CHANGES)),
+            wheels: [AtomicU64::new(NO_PARAM), AtomicU64::new(NO_PARAM)],
+            for_file: AtomicBool::new(false),
+            plays_at: (rate, max_block),
             editor: Mutex::new(None),
             params: Vec::new(),
             values: Vec::new(),
@@ -951,6 +1263,7 @@ impl Instance {
             made.sync_controller();
         }
         made.set_up(rate, max_block, instrument)?;
+        made.read_wheels();
         match made.read_params() {
             Ok(params) => (made.params, made.values) = params.into_iter().unzip(),
             Err(error) => {
@@ -1011,8 +1324,7 @@ impl Instance {
         guard::call(f).map_err(|code| {
             self.crashed.store(code, Ordering::Release);
             self.module.crashed.store(code, Ordering::Release);
-            log::error!("{} was stopped after {}", self.name, guard::describe(code));
-            format!("{} was stopped after {}", self.name, guard::describe(code))
+            guard::stopped(&self.name, code)
         })
     }
 
@@ -1085,8 +1397,13 @@ impl Instance {
         }
         (ins, outs) = self.call(|| (buses(audio, input), buses(audio, output)))?;
         let has_events = self.call(|| !buses(events, input).is_empty())?;
-        // SAFETY: the buses played are switched on, the rest left off; then the setup and activation, as VST3 orders them.
+        // SAFETY: the buses played are switched on, the rest off; then the setup and activation, as VST3 orders them.
         let active = self.call(|| unsafe {
+            // Told so: some start with every input on, and one that then finds no sound at its
+            // sidechain does nothing to what it is handed.
+            for i in usize::from(!instrument)..ins.len() {
+                component.activateBus(audio, input, i as i32, 0);
+            }
             if !ins.is_empty() && !instrument {
                 component.activateBus(audio, input, 0, 1);
             }
@@ -1109,11 +1426,158 @@ impl Instance {
             return Err(format!("{} would not play at {rate} Hz", self.name));
         }
         self.active.store(true, Ordering::Release);
-        // SAFETY: the processor's own answer.
-        let late = self.call(|| unsafe { processor.getLatencySamples() }).unwrap_or(0);
-        self.latency.store(late, Ordering::Release);
+        // What it asked for while it was made is seen to: it is read from here on.
+        self.asked.store(0, Ordering::Release);
+        self.latency.store(self.lateness(), Ordering::Release);
+        self.key_bus = if instrument { 0 } else { ins.iter().skip(1).position(|channels| *channels > 0).map_or(0, |at| at + 1) };
         (self.ins, self.outs, self.events) = (if instrument { Vec::new() } else { ins }, outs, has_events);
         Ok(())
+    }
+
+    /// The frames it says it delays its sound by. Main thread.
+    fn lateness(&self) -> u32 {
+        // SAFETY: the processor's own answer.
+        self.call(|| unsafe { self.processor.getLatencySamples() }).unwrap_or(0)
+    }
+
+    /// Reads how late it is after something that may have changed it; whether it did.
+    fn relate(&self) -> bool {
+        let late = self.lateness();
+        let changed = self.latency.swap(late, Ordering::AcqRel) != late;
+        if changed {
+            crate::late();
+        }
+        changed
+    }
+
+    /// Asks which of its parameters the pitch wheel and channel pressure are: VST3 has no events
+    /// for them. Main thread.
+    fn read_wheels(&self) {
+        let Some(mapping) = self.controller.as_ref().and_then(|controller| controller.cast::<IMidiMapping>()) else { return };
+        for (slot, number) in self.wheels.iter().zip([ControllerNumbers_::kPitchBend, ControllerNumbers_::kAfterTouch]) {
+            let mut id: ParamID = 0;
+            // SAFETY: the controller's own answer, into a plain id.
+            let named = self.call(|| unsafe { mapping.getMidiControllerAssignment(0, 0, number as i16, &mut id) }) == Ok(kResultTrue);
+            slot.store(if named { u64::from(id) } else { NO_PARAM }, Ordering::Release);
+        }
+    }
+
+    /// Takes it out of play and makes it active again, which is when VST3 has a plugin take on what
+    /// it could not while it played; `for_file` tells it that it plays into a file from then on.
+    /// It sits out the block or two this takes. Main thread.
+    fn renew(&self, for_file: bool) {
+        let _held = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
+        let (component, processor, (rate, max_block)) = (&self.component, &self.processor, self.plays_at);
+        // SAFETY: no block is being played (the gate is held): stopped, made inactive, set up and
+        // active again, as VST3 orders them.
+        let active = self.call(|| unsafe {
+            processor.setProcessing(0);
+            component.setActive(0);
+            if for_file {
+                #[allow(clippy::unnecessary_cast)] // C enum is u32 on Unix, i32 on Windows MSVC.
+                let setup = |mode: i32| ProcessSetup {
+                    processMode: mode,
+                    symbolicSampleSize: SymbolicSampleSizes_::kSample32 as i32,
+                    maxSamplesPerBlock: max_block.min(i32::MAX as usize) as i32,
+                    sampleRate: f64::from(rate),
+                };
+                #[allow(clippy::unnecessary_cast)]
+                let (file, heard) = (ProcessModes_::kOffline as i32, ProcessModes_::kRealtime as i32);
+                let took = processor.setupProcessing(&mut setup(file)) == kResultOk;
+                if !took {
+                    processor.setupProcessing(&mut setup(heard));
+                }
+                self.for_file.store(took, Ordering::Release);
+            }
+            component.setActive(1) == kResultOk
+        });
+        self.active.store(active == Ok(true), Ordering::Release);
+        self.restart.store(true, Ordering::Release);
+    }
+
+    /// Sees to what it asked for since the last time ([`Handler::restartComponent`]). Main thread.
+    fn answer(&self) {
+        use RestartFlags_ as flag;
+        #[allow(clippy::unnecessary_cast)] // C enum is u32 on Unix, i32 on Windows MSVC.
+        let (values, wheels, late) = (flag::kParamValuesChanged as u32, flag::kMidiCCAssignmentChanged as u32, flag::kLatencyChanged as u32);
+        #[allow(clippy::unnecessary_cast)]
+        let anew = flag::kReloadComponent as u32 | flag::kIoChanged as u32;
+        let asked = self.asked.swap(0, Ordering::AcqRel);
+        if asked & values != 0 {
+            crate::edited();
+        }
+        if asked & wheels != 0 {
+            self.read_wheels();
+        }
+        if asked & (anew | late) == 0 || self.crash().is_some() {
+            return;
+        }
+        let mut last = self.renewed.lock().unwrap_or_else(PoisonError::into_inner);
+        // One that says so at every turn of a knob, and is as late as ever, plays on.
+        if asked & anew == 0 && last.for_nothing && self.lateness() == self.latency.load(Ordering::Acquire) {
+            return;
+        }
+        if last.at.is_some_and(|at| at.elapsed() < BETWEEN) {
+            self.asked.fetch_or(asked & (anew | late), Ordering::AcqRel);
+            crate::wake();
+            return;
+        }
+        self.renew(false);
+        *last = Renewed { at: Some(Instant::now()), for_nothing: !self.relate() };
+    }
+
+    /// Tells its controller what changed in the sound: its knobs follow their automation, its
+    /// meters move. Main thread.
+    fn tell(&self) {
+        let moved = {
+            let mut moved = self.moved.lock().unwrap_or_else(PoisonError::into_inner);
+            if moved.is_empty() {
+                return;
+            }
+            std::mem::replace(&mut *moved, Vec::with_capacity(MAX_CHANGES))
+        };
+        let Some(controller) = self.controller.as_ref() else { return };
+        self.telling.store(true, Ordering::Release);
+        // SAFETY: the controller's own call, on the main thread as VST3 has it.
+        let _ = self.call(|| unsafe {
+            for (id, value) in moved {
+                controller.setParamNormalized(id, value);
+            }
+        });
+        self.telling.store(false, Ordering::Release);
+    }
+
+    /// Switches its sidechain input on or off: VST3 has buses switched only while a plugin is not
+    /// active, so it sits out the block or two this takes. Main thread.
+    fn switch_key(&self, on: bool) {
+        if self.key_bus == 0 || self.keyed.load(Ordering::Acquire) == on {
+            return;
+        }
+        let _held = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
+        let (component, processor, bus) = (&self.component, &self.processor, self.key_bus as i32);
+        #[allow(clippy::unnecessary_cast)] // C enum is u32 on Unix, i32 on Windows MSVC.
+        let (audio, input) = (MediaTypes_::kAudio as i32, BusDirections_::kInput as i32);
+        // SAFETY: no block is being played (the gate is held): stopped, made inactive, one bus
+        // switched and active again, as VST3 orders them. One that will not have it goes back.
+        let switched = self.call(|| unsafe {
+            processor.setProcessing(0);
+            component.setActive(0);
+            let took = component.activateBus(audio, input, bus, TBool::from(on)) == kResultOk && component.setActive(1) == kResultOk;
+            if !took {
+                component.setActive(0);
+                component.activateBus(audio, input, bus, TBool::from(!on));
+            }
+            (took, took || component.setActive(1) == kResultOk)
+        });
+        let (took, active) = switched.unwrap_or((false, false));
+        self.active.store(active, Ordering::Release);
+        self.restart.store(true, Ordering::Release);
+        if took {
+            self.keyed.store(on, Ordering::Release);
+            self.relate();
+        } else {
+            log::warn!("{} would not switch its sidechain input", self.name);
+        }
     }
 
     /// Its state as it saves it: the component's, then a separate controller's. Main thread.
@@ -1225,6 +1689,8 @@ impl Instance {
     /// Runs what its editor's run loop has due, and an editor closed by the user goes; when its
     /// run loop's next timer is due. Main thread.
     pub(crate) fn idle(&self) -> Option<Instant> {
+        self.answer();
+        self.tell();
         let due = self.editor.lock().unwrap_or_else(PoisonError::into_inner).as_ref().map(|e| e.frame.due());
         if let Some((files, timers)) = due {
             let frame = || self.editor.lock().unwrap_or_else(PoisonError::into_inner).as_ref().map(|e| e.frame.clone());
@@ -1303,6 +1769,8 @@ impl Drop for Instance {
 /// A copy of a VST3 plugin as the render plays it.
 pub struct Vst3 {
     instance: Option<Arc<Instance>>,
+    /// When it was made: it is given time to settle before it is taken down.
+    made: Instant,
     handle: u64,
     instrument: bool,
     processing: bool,
@@ -1317,8 +1785,11 @@ pub struct Vst3 {
     /// The value (0..1) each of its parameters was last sent, in the order of `Instance::params`:
     /// where a change jumps from.
     last: Vec<ParamValue>,
+    /// Where the pitch wheel and channel pressure were left, 0..1.
+    wheel: [ParamValue; 2],
     /// The sound handed to an effect, and room for output channels past the render's two.
     input: Vec<Vec<f32>>,
+    key: Key,
     extra: Vec<Vec<f32>>,
     in_ptrs: Vec<*mut f32>,
     out_ptrs: Vec<*mut f32>,
@@ -1333,6 +1804,7 @@ pub fn load(path: &Path, id: &str, state: &[u8], rate: f32, max_block: usize) ->
     let (path, id, state) = (path.to_path_buf(), id.to_string(), state.to_vec());
     main_thread::run(move || {
         let module = Module::open(&path)?;
+        keep(&module);
         let instrument = module.plugins.iter().find(|d| d.id == id).is_some_and(|d| d.instrument);
         let instance = Instance::new(&module, &id, &state, rate, max_block, instrument)?;
         Ok(Box::new(Vst3::new(instance, instrument, rate, max_block)) as Box<dyn Played>)
@@ -1345,11 +1817,13 @@ impl Vst3 {
         let outs = instance.outs.first().copied().unwrap_or(0).max(0) as usize;
         let handle = NEXT.fetch_add(1, Ordering::Relaxed);
         let last = instance.values.clone();
+        let side = instance.ins.get(instance.key_bus).filter(|_| instance.key_bus > 0).copied().unwrap_or(0).max(0) as usize;
         let instance = Arc::new(instance);
         INSTANCES.lock().unwrap_or_else(PoisonError::into_inner).push((handle, Arc::downgrade(&instance)));
         let room = |n: usize| (0..n).map(|_| vec![0.0; max_block]).collect::<Vec<_>>();
         Vst3 {
             instance: Some(instance),
+            made: Instant::now(),
             handle,
             instrument,
             processing: false,
@@ -1357,9 +1831,11 @@ impl Vst3 {
             events: ComWrapper::new(Events { list: RefCell::new(Vec::with_capacity(512)) }),
             changes: Changes::new(),
             reported: Changes::new(),
-            pending: Vec::with_capacity(MAX_EDITS),
+            pending: Vec::with_capacity(MAX_CHANGES),
             last,
+            wheel: [0.5, 0.0],
             input: room(ins),
+            key: Key::new(side, max_block),
             extra: room(outs.saturating_sub(2)),
             in_ptrs: Vec::with_capacity(ins),
             out_ptrs: Vec::with_capacity(outs.max(2)),
@@ -1414,6 +1890,24 @@ impl Played for Vst3 {
             self.pending.clear();
             return;
         }
+        // Its buses are being switched, or it would not start again after that: nothing is played,
+        // and an effect lets the sound past.
+        let held = match instance.gate.try_lock() {
+            Ok(held) => Some(held),
+            Err(TryLockError::Poisoned(held)) => Some(held.into_inner()),
+            Err(TryLockError::WouldBlock) => None,
+        };
+        if held.is_none() || !instance.active.load(Ordering::Acquire) {
+            if self.instrument {
+                l.fill(0.0);
+                r.fill(0.0);
+            }
+            self.pending.clear();
+            return;
+        }
+        if instance.restart.swap(false, Ordering::AcqRel) {
+            self.processing = false;
+        }
         AUDIO.with(|audio| audio.set(true));
         let processor = instance.processor.clone();
         if !self.processing {
@@ -1424,8 +1918,7 @@ impl Played for Vst3 {
         {
             let mut list = self.events.list.borrow_mut();
             list.clear();
-            // shortcut: channel pressure and the pitch wheel are not sent; they reach a VST3 plugin
-            // only as the parameters its IMidiMapping names, which are not asked for yet.
+            // (Channel pressure and the pitch wheel are no events in VST3: they go as parameters below.)
             let sent = |n: &&Note| (n.at as usize) < frames && instance.events && matches!(n.touch, Touch::Key | Touch::Pressure);
             list.extend(notes.iter().filter(sent).map(|n| {
                 let pitch = i16::from(n.key.min(127));
@@ -1452,7 +1945,8 @@ impl Played for Vst3 {
         // The edits its editor made since the last block, at its start.
         self.changes.clear();
         if let Ok(mut edits) = instance.edits.try_lock() {
-            for (id, value) in edits.drain(..) {
+            let some = edits.len().min(EDITS_A_BLOCK);
+            for (id, value) in edits.drain(..some) {
                 if let Some(queue) = self.changes.queue(id).and_then(|at| self.changes.queues.get(at)) {
                     queue.jump(0, value, value);
                 }
@@ -1463,10 +1957,26 @@ impl Played for Vst3 {
                 }
             }
         }
+        // The wheel and the pressure, as the parameters it named for them.
+        for n in notes.iter().filter(|n| (n.at as usize) < frames && n.vel.is_finite()) {
+            let (which, value) = match n.touch {
+                Touch::Bend => (0, (f64::from(n.vel.clamp(-1.0, 1.0)) + 1.0) * 0.5),
+                Touch::ChannelPressure => (1, f64::from(n.vel.clamp(0.0, 1.0))),
+                Touch::Key | Touch::Pressure => continue,
+            };
+            let (Some(slot), Some(was)) = (instance.wheels.get(which), self.wheel.get_mut(which)) else { continue };
+            let Ok(id) = ParamID::try_from(slot.load(Ordering::Acquire)) else { continue };
+            if let Some(queue) = self.changes.queue(id).and_then(|at| self.changes.queues.get(at)) {
+                queue.jump(n.at as int32, value, *was);
+                *was = value;
+            }
+        }
         // The automation's, on the block's frames, to the parameters it may change. A change is a
         // jump: the value it comes from stays to the frame before (a plugin that ramps between
         // points would otherwise start toward it early).
         let end = frames as int32 - 1;
+        // What of it moves, its controller is told, for its knobs to follow.
+        let mut moved = instance.moved.try_lock().ok();
         for c in self.pending.drain(..) {
             let Ok(at) = instance.params.binary_search_by_key(&c.id, |p| p.id) else { continue };
             if !c.value.is_finite() || !instance.params[at].automatable {
@@ -1479,8 +1989,12 @@ impl Played for Vst3 {
             if let Some(was) = self.last.get_mut(at) {
                 *was = value;
             }
+            if let Some(moved) = moved.as_mut() {
+                note(moved, c.id, value);
+            }
         }
-        // Room for the changes it reports (its meters, say), which are not read yet.
+        drop(moved);
+        // Room for the changes it reports (its meters, say).
         self.reported.clear();
 
         let ins = self.input.len();
@@ -1512,6 +2026,10 @@ impl Played for Vst3 {
         if let Some(first) = inputs.first_mut().filter(|_| ins > 0) {
             *first = bus(&mut self.in_ptrs, ins);
         }
+        if let Some(side) = inputs.get_mut(instance.key_bus).filter(|_| instance.keyed.load(Ordering::Acquire)) {
+            let channels = self.key.channels();
+            *side = bus(self.key.ready(), channels);
+        }
         if let Some(first) = outputs.first_mut().filter(|_| declared > 0) {
             let channels = declared.min(self.out_ptrs.len());
             *first = bus(&mut self.out_ptrs, channels);
@@ -1521,7 +2039,7 @@ impl Played for Vst3 {
         let mut context = context_of(transport, self.rate);
         #[allow(clippy::unnecessary_cast)] // C enum is u32 on Unix, i32 on Windows MSVC.
         let mut data = ProcessData {
-            processMode: ProcessModes_::kRealtime as i32,
+            processMode: if instance.for_file.load(Ordering::Acquire) { ProcessModes_::kOffline as i32 } else { ProcessModes_::kRealtime as i32 },
             symbolicSampleSize: SymbolicSampleSizes_::kSample32 as i32,
             numSamples: frames as i32,
             numInputs: (instance.ins.len().min(16)) as i32,
@@ -1542,6 +2060,13 @@ impl Played for Vst3 {
         // in `data` lives until the call returns.
         let done = instance.call(|| unsafe { processor.process(&mut data) });
         AUDIO.with(|audio| audio.set(false));
+        if done.is_ok() && self.reported.count.get() > 0 && let Ok(mut moved) = instance.moved.try_lock() {
+            for queue in self.reported.queues.iter().take(self.reported.count.get()) {
+                if let Some((_, value)) = queue.points.borrow().last().filter(|(_, value)| value.is_finite()) {
+                    note(&mut moved, queue.id.get(), *value);
+                }
+            }
+        }
         match done {
             Ok(_) if declared == 1 => r[..frames].copy_from_slice(&l[..frames]),
             Ok(_) => {}
@@ -1559,6 +2084,8 @@ impl Played for Vst3 {
 
     fn silence(&mut self) {
         let Some(instance) = self.instance.as_ref() else { return };
+        // Held: it is stopped as its buses are switched, and starts anew with the next block.
+        let Ok(_held) = instance.gate.try_lock() else { return };
         if self.processing {
             let processor = instance.processor.clone();
             // SAFETY: the render's thread; stopping lets the plugin drop what it holds.
@@ -1584,6 +2111,37 @@ impl Played for Vst3 {
         self.instance.as_ref().map_or(0, |instance| instance.latency.load(Ordering::Acquire) as usize)
     }
 
+    fn late(&self) -> Option<Arc<AtomicU32>> {
+        self.instance.as_ref().map(|instance| instance.latency.clone())
+    }
+
+    fn for_file(&self) -> Option<Box<dyn FnOnce() + Send>> {
+        let instance = self.instance.clone()?;
+        Some(Box::new(move || {
+            let _ = main_thread::run(move || {
+                instance.renew(true);
+                instance.latency.store(instance.lateness(), Ordering::Release);
+            });
+        }))
+    }
+
+    fn takes_key(&self) -> bool {
+        self.key.channels() > 0
+    }
+
+    fn key_switch(&self) -> Option<KeySwitch> {
+        let instance = self.instance.clone().filter(|_| self.key.channels() > 0)?;
+        Some(Box::new(move |on| {
+            let _ = main_thread::run(move || instance.switch_key(on));
+        }))
+    }
+
+    fn key(&mut self, l: &[f32], r: &[f32]) {
+        if self.instance.as_ref().is_some_and(|instance| instance.keyed.load(Ordering::Acquire)) {
+            self.key.hand(l, r);
+        }
+    }
+
     fn params(&self) -> Vec<Param> {
         self.instance.as_ref().map_or_else(Vec::new, |instance| instance.params.clone())
     }
@@ -1599,7 +2157,7 @@ impl Drop for Vst3 {
     fn drop(&mut self) {
         self.silence();
         if let Some(instance) = self.instance.take() {
-            main_thread::post(move || drop(instance));
+            main_thread::retire(self.made, instance, |instance| instance.close_editor());
         }
     }
 }

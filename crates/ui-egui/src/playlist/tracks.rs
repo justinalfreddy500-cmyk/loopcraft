@@ -124,8 +124,9 @@ fn shown_name(project: &Project, track: usize) -> String {
 }
 
 /// The rows of the project's tracks; `armed` is the track armed for recording, `monitored` the
-/// mixer track the audio input is heard through.
-pub(super) fn rows(project: &Project, armed: Option<usize>, monitored: Option<usize>) -> TrackRows {
+/// mixer tracks a live input is heard through, `takes` the tracks with several takes and `open`
+/// the one that shows them.
+pub(super) fn rows(project: &Project, armed: Option<usize>, monitored: &[usize], takes: &[usize], open: Option<usize>) -> TrackRows {
     let names = project.tracks.iter().enumerate().map(|(i, track)| {
         // An unnamed track linked to a mixer track goes by that track's name, as in "Insert 1".
         let linked = track.insert.filter(|at| *at != 0 && track.name.is_empty()).and_then(|at| project.mixer.get(at));
@@ -162,7 +163,7 @@ pub(super) fn rows(project: &Project, armed: Option<usize>, monitored: Option<us
                     "Mixer routing: choose this track's audio output or add a normal send",
                 ).on(project.tracks[i].insert.is_some()),
             ];
-            // An audio track, as FL Studio's: its input and monitoring sit on the header.
+            // An audio track, as FL Studio's: its input, and where it is recorded from and when it is heard, sit on the header.
             if insert.is_some() || armed == Some(i) {
                 actions.push(TrackAction::new(
                     ActionId::new("input"),
@@ -170,13 +171,19 @@ pub(super) fn rows(project: &Project, armed: Option<usize>, monitored: Option<us
                     "Audio input source: the microphone or line input recorded onto this track",
                 ));
             }
-            if insert.is_some() {
-                let heard = monitored == insert;
+            if let Some(insert) = insert {
                 actions.push(TrackAction::new(
                     ActionId::new("monitor"),
                     "loopcraft-monitor",
-                    "Monitor input: hear the input through this track's mixer track. Use headphones, or it may feed back",
-                ).on(heard));
+                    "Record and monitor: select what is included when recording audio, and when this track's input is heard. The same menu as in the mixer. Lit while the input is heard",
+                ).on(monitored.contains(&insert)));
+            }
+            if takes.contains(&i) {
+                actions.push(TrackAction::new(
+                    ActionId::new("takes"),
+                    if open == Some(i) { "loopcraft-up" } else { "loopcraft-down" },
+                    "Takes: show every take of this track under it, and drag across the part you want from each",
+                ).on(open == Some(i)));
             }
             actions
         })
@@ -196,7 +203,7 @@ pub(super) fn rows(project: &Project, armed: Option<usize>, monitored: Option<us
                 project
                     .clips
                     .iter()
-                    .filter(|clip| on(clip.track) && !clip.frozen_original())
+                    .filter(|clip| on(clip.track) && !clip.hidden())
                     .map(|clip| TimeRange::from_bounds(grid::at(clip.start), grid::at(clip.end())))
                     .collect()
             } else {
@@ -249,20 +256,15 @@ pub(super) fn events(app: &mut LoopcraftApp, project: &Project, event: &TrackEve
     }
     height_turn(app, &event.height_steps, track);
     match &event.action {
-        Some((id, rect, _)) if id.0 == "more" => app.playlist.track_menu = Some(TrackMenu { track, at: *rect, colour: false, routing: false, input: false }),
-        Some((id, rect, _)) if id.0 == "input" => app.playlist.track_menu = Some(TrackMenu { track, at: *rect, colour: false, routing: false, input: true }),
-        Some((id, _, false)) if id.0 == "monitor" => {
-            if let Some(insert) = project.tracks.get(track).and_then(|row| row.insert) {
-                let on = app.session.monitor_input && crate::prefs::stored().monitor_track as usize == insert;
-                if !on {
-                    app.exec("options.set", json!({"monitor_track": insert}));
-                }
-                app.exec("options.monitorInput", json!({"on": !on}));
-            }
-        }
+        Some((id, rect, _)) if id.0 == "more" => app.playlist.track_menu = Some(TrackMenu { track, at: *rect, colour: false, routing: false, input: false, record: false }),
+        Some((id, rect, _)) if id.0 == "input" => app.playlist.track_menu = Some(TrackMenu { track, at: *rect, colour: false, routing: false, input: true, record: false }),
+        Some((id, rect, _)) if id.0 == "monitor" => app.playlist.track_menu = Some(TrackMenu { track, at: *rect, colour: false, routing: false, input: false, record: true }),
         Some((id, rect, _)) if id.0 == "routing" => {
             app.playlist.routing_search.clear();
-            app.playlist.track_menu = Some(TrackMenu { track, at: *rect, colour: false, routing: true, input: false });
+            app.playlist.track_menu = Some(TrackMenu { track, at: *rect, colour: false, routing: true, input: false, record: false });
+        }
+        Some((id, _, false)) if id.0 == "takes" => {
+            app.exec("playlist.showTakes", json!({"track": track}));
         }
         Some((id, _, false)) if id.0 == "arm" => {
             app.exec("playlist.armTrack", json!({"track": track}));
@@ -270,7 +272,7 @@ pub(super) fn events(app: &mut LoopcraftApp, project: &Project, event: &TrackEve
         _ => {}
     }
     if let Some(rect) = event.label_menu {
-        app.playlist.track_menu = Some(TrackMenu { track, at: rect, colour: true, routing: false, input: false });
+        app.playlist.track_menu = Some(TrackMenu { track, at: rect, colour: true, routing: false, input: false, record: false });
     }
 }
 
@@ -411,13 +413,34 @@ pub(super) fn toggled(
     }
 }
 
+/// The record and monitor menu of an audio track's header speaker (`playlist.track<i>.recordMenu`): the
+/// mixer track's own.
+pub(super) fn record_menu(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project, track: usize) {
+    let Some(insert) = project.tracks.get(track).and_then(|row| row.insert).filter(|insert| *insert != 0) else { return };
+    let armed = app.session.view.arrange.armed;
+    if let Some((command, params)) = crate::settings::record_menu(ui, &format!("playlist.track{track}.recordMenu"), project, armed, insert) {
+        app.exec(command, params);
+    }
+}
+
 /// The input list of an audio track's header button (`playlist.track<i>.inputMenu`).
 pub(super) fn input_source_menu(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project, track: usize) {
     let Some(row) = project.tracks.get(track) else { return };
     let choices = crate::settings::input_choices(app);
     let armed = app.session.view.arrange.armed == Some(track);
-    if let Some(input) = crate::settings::input_rows(ui, &format!("playlist.track{track}.inputMenu"), &choices, true)
-        && app.exec("options.set", input).is_some()
+    let chosen = crate::settings::track_input(project, app.session.view.arrange.armed, track);
+    let key = format!("playlist.track{track}.inputMenu");
+    let none = MenuItem::new("(none)").radio_mark(chosen.is_none()).automation_key(format!("{key}.none")).show(ui).ran;
+    Divider::horizontal().show(ui);
+    let picked = crate::settings::input_rows(ui, &key, &choices, chosen);
+    if none {
+        app.exec("playlist.trackInput", json!({"track": track, "none": true}));
+        if armed {
+            app.exec("playlist.armTrack", json!({"track": track, "on": false}));
+        }
+    }
+    if let Some(input) = picked
+        && app.exec("playlist.trackInput", json!({"track": track, "channel": input.channel, "stereo": input.stereo})).is_some()
         && !armed
         && !row.locked
     {
@@ -486,8 +509,9 @@ pub(super) fn menu(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project, track
                 Divider::horizontal().show(ui);
                 let _ = MenuItem::heading("Audio track options").show(ui);
                 Menu::submenu_row_keyed(ui, "Select audio input", format!("{menu}.mode.input"), true, None, |ui, _| {
-                    if let Some(params) = crate::settings::input_rows(ui, &format!("{menu}.mode.input"), &inputs, true) {
-                        action = Some(("options.set", params));
+                    let chosen = crate::settings::track_input(project, app.session.view.arrange.armed, track);
+                    if let Some(input) = crate::settings::input_rows(ui, &format!("{menu}.mode.input"), &inputs, chosen) {
+                        action = Some(("playlist.trackInput", json!({"track": track, "channel": input.channel, "stereo": input.stereo})));
                     }
                 });
                 let arm = MenuItem::new("Arm recording").radio_mark(armed);
@@ -501,7 +525,7 @@ pub(super) fn menu(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project, track
             }
         });
         // The Mute tool leaves frozen originals alone. Collect the indices only when a command runs.
-        let clips = || project.clips.iter().enumerate().filter(|(_, c)| c.track == track && !c.frozen_original()).map(|(i, _)| i);
+        let clips = || project.clips.iter().enumerate().filter(|(_, c)| c.track == track && !c.hidden()).map(|(i, _)| i);
         let has_clips = clips().next().is_some();
         // A frozen track plays one audio clip in place of its clips, which wait behind it.
         let frozen = project.clips.iter().any(|c| c.track == track && c.audio.frozen != 0);

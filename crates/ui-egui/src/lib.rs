@@ -103,7 +103,7 @@ pub use craft::platform::appearance::SystemReader;
 #[cfg(target_arch = "wasm32")]
 pub use craft::ui::runtime::egui::plugin::attach_accessibility_canvas;
 pub use loopcraft_engine::recording::TakeFile;
-pub use recording::{InputInfo, Latency, Monitored};
+pub use recording::{InputInfo, Latency, Monitored, MonitoredInput};
 
 /// The id every OS window of the app carries (dock icon, Wayland compositor rules).
 // The nightly build's id lives in the launcher, which this crate cannot read: the launcher sets the
@@ -226,12 +226,27 @@ pub trait PluginHost {
     }
     /// Closes only the native editor. Its plug-in stays loaded in the project.
     fn close_editor(&mut self, _handle: u64) {}
+    /// Puts the editor windows away while the app shows a dialog they would cover, and brings them
+    /// back after. Called every frame.
+    fn put_editors_away(&mut self, _away: bool) {}
     /// Titles the editor window of `handle` and sets whether it is Detached.
     fn set_editor_window(&mut self, _handle: u64, _title: &str, _detached: bool) {}
     /// Shows `menu` under the arrow of the editor window of `handle`.
     fn show_editor_menu(&mut self, _handle: u64, _menu: Vec<MenuEntry>) {}
     /// What was picked in the editor windows since last asked: the copy and the row (0: the arrow).
     fn take_editor_picks(&mut self) -> Vec<(u64, u32)> {
+        Vec::new()
+    }
+    /// Whether a plugin was edited in its own editor since last asked.
+    fn take_edited(&mut self) -> bool {
+        false
+    }
+    /// Whether a plugin changed how late its sound is since last asked.
+    fn take_late(&mut self) -> bool {
+        false
+    }
+    /// The plugins that crashed and were stopped since last asked, by name.
+    fn take_stopped(&mut self) -> Vec<String> {
         Vec::new()
     }
     /// What stopped the copy `handle`, when its code crashed.
@@ -1029,14 +1044,23 @@ impl LoopcraftApp {
     /// Ends the take and keeps what it captured in the playlist: the channels the input
     /// settings pick, moved earlier by the round trip ([`recording`]).
     fn end_take(&mut self) {
-        let (Some(pos), Some(recorder)) = (self.take.take(), self.recorder.as_mut()) else { return };
-        let (waited, stopped, saved) = (std::mem::take(&mut self.waited), recorder.stop(), loopcraft_engine::prefs::stored());
+        let Some(pos) = self.take.take() else { return };
+        let (capture, saved) = (self.rec.inside.take(), loopcraft_engine::prefs::stored());
+        let inside = capture.as_ref().map(|capture| (capture.late, capture.input));
+        // (What the song plays by itself is captured from where it starts: there is no wait in it.)
+        let waited = std::mem::take(&mut self.waited) && inside.is_none_or(|(_, input)| input);
+        let stopped = match (capture, self.recorder.as_mut()) {
+            (Some(capture), _) => capture.stop(),
+            (None, Some(recorder)) => recorder.stop(),
+            (None, None) => return,
+        };
         let mut silent = false;
         let kept = stopped.and_then(|mut file| {
             let committed = file.read().and_then(|audio| {
-                let audio = recording::chosen(audio, saved.input_channel as usize, saved.input_stereo, saved.mono_files);
+                let audio =
+                    if inside.is_some() { audio } else { recording::chosen(audio, saved.input_channel as usize, saved.input_stereo, saved.mono_files) };
                 silent = audio.channels.iter().all(|channel| channel.iter().all(|s| *s == 0.0));
-                let (start, take) = self.take_plan(pos, audio.sample_rate, waited);
+                let (start, take) = self.take_plan(pos, audio.sample_rate, waited, inside);
                 self.session.commit_take(if waited { heard(audio) } else { audio }, start, &take)
             });
             match committed {
@@ -1048,6 +1072,9 @@ impl LoopcraftApp {
         });
         match kept {
             Ok(Some(trouble)) => self.status = format!("Audio recording: {trouble}"),
+            Ok(None) if silent && inside.is_some_and(|(_, input)| !input) => {
+                self.status = "The take is silent: nothing sounds in this mixer track at the point it is recorded from (the button beside its input)".into();
+            }
             Ok(None) if silent => self.status = "The take is silent: check the input picked, its level, and that Windows lets desktop apps use the microphone".into(),
             Ok(None) if self.rec.clipped => self.status = "The input clipped during this take: turn it down and record the take again".into(),
             Ok(None) => self.status.clear(),
@@ -1070,38 +1097,54 @@ impl LoopcraftApp {
             self.status = "Recording audio needs an audio input: it is not available in this version of LoopCraft".into();
         }
         // A cancelled recording lets its take go, and its file with it.
-        if std::mem::take(&mut self.session.live.cancelled)
-            && let (Some(_), Some(recorder)) = (self.take.take(), self.recorder.as_mut())
-        {
-            let _ = recorder.stop();
+        if std::mem::take(&mut self.session.live.cancelled) && self.take.take().is_some() {
+            if let Some(capture) = self.rec.inside.take() {
+                drop(capture);
+            } else if let Some(recorder) = self.recorder.as_mut() {
+                let _ = recorder.stop();
+            }
         }
         self.follow_input();
+        // An output that came back at another rate adds nothing to a take captured inside the mixer.
+        if self.rec.inside.as_ref().is_some_and(|capture| !capture.current(self.session.with_renderer(|r| r.sample_rate()))) {
+            self.end_take();
+            if self.status.is_empty() {
+                self.status = "The output came back at another sample rate: the take was kept as far as it had come, and recording stopped".into();
+            }
+        }
         let waiting = self.lead == LeadIn::Input;
         if waiting && self.take.is_some() && self.rec.level > INPUT_THRESHOLD {
             self.session.with_renderer(|r| r.go());
         }
         let counting = self.recording && self.session.record_audio && self.transport.playing && self.lead == LeadIn::Count;
         let want = self.recording && self.session.record_audio && self.transport.playing && self.lead != LeadIn::Count;
-        // Kept open from the count-in into the take that follows it.
+        // Kept open from the count-in into the take that follows it, and while a track is armed,
+        // for its meter.
+        let (armed, own) = (self.armed_input().is_some(), self.records_own_sound());
         if let Some(recorder) = self.recorder.as_mut() {
-            recorder.warm(counting || want);
+            recorder.warm(armed || (counting || want) && !own);
         }
         if want == std::mem::replace(&mut self.capture_wanted, want) {
             return;
         }
         if !want {
             self.end_take();
+        } else if !self.session.song_mode && armed {
+            // The armed track's take goes into the playlist: the song plays, and the take begins with it.
+            self.exec("transport.mode", json!({"mode": "song"}));
+            self.capture_wanted = false;
         } else if !self.session.song_mode {
             self.status = "Audio is recorded into the playlist: switch to song mode (L)".into();
         } else if self.recorder.is_some() {
-            match self.start_capture() {
+            match self.begin_take(waiting) {
                 // Read once the device is open: opening it takes a moment, and the song plays on.
-                Ok(()) => {
+                Ok(began) => {
                     // With no loop region or marker, a looping song goes round the whole song (to
                     // its End marker while Record is armed): with Loop record on, each pass is a take,
                     // as round a loop; with it off, the recording is kept whole.
                     let stack = self.session.record.loop_record;
                     let (mut pos, song) = self.session.with_renderer(|r| (r.pos_ticks(), r.song_recording_boundary().filter(|_| stack && r.looping)));
+                    pos = began.unwrap_or(pos);
                     let explicit = self.session.looped(pos);
                     let lap = explicit.or(song.map(|(from, to)| (from.unwrap_or(0), to)));
                     // At or past the End marker the song wraps before it plays: the take starts there.
@@ -1113,7 +1156,13 @@ impl LoopcraftApp {
                     (self.take, self.waited) = (Some(pos), waiting);
                     (self.rec.started, self.rec.lap, self.rec.whole, self.rec.clipped) = (self.now, lap, explicit.is_none(), false);
                 }
-                Err(e) => self.status = format!("Audio recording did not start: {e}. Choose an input under Options > Audio settings"),
+                // Nothing goes on as if it were recorded: the song stops, and the reason is asked to be read.
+                Err(e) => {
+                    self.exec("transport.stop", json!({}));
+                    self.capture_wanted = false;
+                    self.status = format!("Audio recording did not start: {e}. Choose an input under Options > Audio settings");
+                    dialogs::tell_not_recorded(self);
+                }
             }
         }
     }
@@ -1174,6 +1223,14 @@ impl LoopcraftApp {
                 let warned: Vec<&str> =
                     v["warning"].as_str().into_iter().chain(v["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str)).collect();
                 self.status = warned.join("; ");
+                // An empty pattern plays nothing, while the song is in the playlist: say where it plays.
+                if v["playing"] == true && self.status.is_empty() && !self.session.song_mode {
+                    let project = &self.session.project;
+                    let empty = project.patterns.get(self.session.pattern).is_none_or(|pattern| pattern.notes.iter().all(|(_, notes)| notes.is_empty()));
+                    if empty && project.clips.iter().any(|clip| !clip.hidden()) {
+                        self.status = "This pattern is empty: the playlist plays in song mode (L)".into();
+                    }
+                }
                 // A plugin added by hand opens its editor. (A command from outside does not come
                 // this way, and a channel made for a file is not asked to show its knobs.)
                 let added = match id {
@@ -1799,8 +1856,19 @@ impl LoopcraftApp {
         if !self.settings.midi_reconnect_pending(&self.session) {
             self.midi_input();
         }
+        let asking = self.dialogs.shows_modal();
         if let Some(host) = self.plugin_host.as_mut() {
             host.idle();
+            host.put_editors_away(asking);
+            if host.take_edited() {
+                self.session.plugin_edited();
+            }
+            if host.take_late() {
+                self.session.plugins_late();
+            }
+            if let Some(name) = host.take_stopped().pop() {
+                self.status = format!("{name} crashed and was stopped; LoopCraft goes on without it: remove it and add it again");
+            }
         }
     }
 
@@ -1845,6 +1913,12 @@ impl LoopcraftApp {
         }
     }
 
+    /// The mixer track the armed playlist track records its input through, while audio is recorded.
+    fn armed_input(&self) -> Option<usize> {
+        let track = self.session.view.arrange.armed.filter(|_| self.session.record_audio && !self.records_own_sound())?;
+        self.session.project.tracks.get(track)?.insert
+    }
+
     /// What the renderer reported since the last frame: the transport, the record markers and the
     /// meters. Once a frame, from `logic`.
     fn begin_frame(&mut self, ctx: &egui::Context) {
@@ -1881,7 +1955,7 @@ impl LoopcraftApp {
         let fall = if reduced { 0.0 } else { 0.86 };
         for (m, p) in self.meters.iter_mut().zip(&self.heard.peaks) {
             for (m, p) in m.iter_mut().zip(p) {
-                *m = if playing { p.max(*m * fall) } else { *m * fall };
+                *m = p.max(*m * fall);
             }
         }
         if let Some(levels) = self.settings.master_levels() {
@@ -1891,9 +1965,29 @@ impl LoopcraftApp {
                 self.meters.push(levels);
             }
         }
+        // As in FL Studio, the armed track's strip shows what comes into it, through its fader. An
+        // input is never quite silent, so its meter does not count as one still falling back: that
+        // would draw without a pause for as long as a track is armed.
+        let armed = self.armed_input();
+        if let Some(insert) = armed {
+            let volume = self.session.project.mixer.get(insert).map_or(0.0, |strip| strip.volume);
+            if let Some(meter) = self.meters.get_mut(insert) {
+                *meter = meter.map(|m| m.max(self.rec.level * volume));
+            }
+        }
+        // While an input is open, for that track or for one that is heard without being armed.
+        if armed.is_some() || self.rec.monitoring.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(40));
+        }
         self.mixer.hold(&self.meters);
-        if playing || self.meters.iter().flatten().any(|m| *m > 1e-3) {
-            ctx.request_repaint();
+        // As it plays, a frame is drawn every 25 ms and not one right after another: a frame may take
+        // most of a screen's, and the plugins' windows live on this thread too, where Windows lets them
+        // draw only while nothing else waits. (egui takes a screen's frame off what it is asked for.)
+        if playing || (armed.is_none() && self.meters.iter().flatten().any(|m| *m > 1e-3)) {
+            ctx.request_repaint_after(std::time::Duration::from_millis(41));
+        } else if !self.plugin_windows.is_empty() {
+            // An open plugin may start to sound by itself with the song stopped: its meter is looked at.
+            ctx.request_repaint_after(std::time::Duration::from_millis(200));
         }
     }
 

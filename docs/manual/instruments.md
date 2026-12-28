@@ -37,7 +37,7 @@ drag is one undo step.
 
 ![The Sampler window on its Sample page: the waveform with the play region and a crossfaded loop, the row of pages, and the knobs of the page](images/instrument-sampler.png)
 
-It has more knobs than fit one window, so they are on five pages; the keys under the waveform turn
+It has more knobs than fit one window, so they are on seven pages; the keys under the waveform turn
 them. Every knob can be automated wherever it is. As a sampler comes, everything on the Filter, LFO
 and Pitch pages is off and it simply plays its sample.
 
@@ -90,6 +90,14 @@ note of a chord moves together and a bar sounds the same every time it is played
 off, by its own amount, the same each time the song is played; **Vel > pitch** plays soft notes
 lower.
 
+**Shape** and **Effects** treat the sample itself, once, before any note plays it, as FL Studio's
+precomputed effects do: nothing of it costs processor time while the song plays, and the file on disk
+is not touched. **Shape** removes a constant offset, normalises, reverses polarity, swaps left and
+right, sweeps the stereo image over the sample's length, fades it in and out, and trims the quiet end
+off. **Effects** has a boost with clipping, a tilt from dark to bright, a ring modulation, a filter
+with its resonance, two reverbs, a delay between the two sides and **Pogo**, which bends the pitch at the
+start of the sample: up into place, or down. As a sampler comes, all of it is off.
+
 The factory presets (Tight One-Shot, Pad Swell, Plucky, Low-Pass Sweep, Wobble, Pitch Drop, Reverse
 Swell, Vibrato Lead, Humanised Hits, Gated Stab) set these pages and leave the sample you have
 loaded. Polyphony, portamento, the arpeggiator and echoes are the channel's, in the strip at the
@@ -104,7 +112,8 @@ level, through one envelope and a low-pass filter. [Parameters](_generated/instr
 ## Drum Synth
 
 One synthesised drum per channel: kick, snare, clap, closed hat, open hat, tom, rimshot, cowbell or
-cymbal, with tune, decay and tone. The drum channels of a new project are Drum Synths.
+cymbal, with tune, decay and tone. The drum channels of a new project are Drum Synths,
+and the **Drums** group of the rack's **+** adds more, one by one.
 [Parameters](_generated/instruments.md#drum-synth).
 
 ## Pluck

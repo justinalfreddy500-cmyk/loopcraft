@@ -4,7 +4,7 @@
 //! its slots. Inserts are addressed by index, so whatever moves them renumbers everything that
 //! names one ([`renumber`]).
 
-use loopcraft_project::{ClipSource, EffectSlot, Insert, Plugin, PluginKind, Project, Send, Target};
+use loopcraft_project::{ClipSource, EffectSlot, InputMonitor, Insert, Plugin, PluginKind, Project, Send, Target};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -116,6 +116,12 @@ fn set_to_master(s: &mut Session, p: &Value, on: bool) -> Result<Value> {
 fn mixer_route(s: &mut Session, p: &Value) -> Result<Value> {
     let on = flag(p, "to_master")?.ok_or_else(|| Error::BadParam("'to_master' (true or false) is required".into()))?;
     set_to_master(s, p, on)
+}
+
+/// Whether what mixer track `from` puts out reaches track `goal` over the sends: a send from `goal`
+/// to `from` would then close a loop.
+pub fn reaches(project: &Project, from: usize, goal: usize) -> bool {
+    path(&project.mixer, from, goal).is_some()
 }
 
 /// The inserts a signal passes from `from` to reach `goal` over the sends, both ends included.
@@ -583,7 +589,7 @@ fn remove_insert(s: &mut Session, p: &Value) -> Result<Value> {
 fn trim_unused(s: &mut Session, p: &Value) -> Result<Value> {
     let with_effects = flag(p, "with_effects")?.unwrap_or(false);
     let project = &s.project;
-    let mut kept: Vec<bool> = project.mixer.iter().enumerate().map(|(i, ins)| i == 0 || (!with_effects && !ins.effects.is_empty())).collect();
+    let mut kept: Vec<bool> = project.mixer.iter().enumerate().map(|(i, ins)| i == 0 || ins.monitor == InputMonitor::On || (!with_effects && !ins.effects.is_empty())).collect();
     let tracks = project.tracks.iter().chain(project.arrangements.iter().flat_map(|a| &a.tracks)).filter_map(|track| track.insert);
     let prefs = s.prefs();
     let metronome = usize::try_from(prefs.metronome_track).ok();
@@ -632,6 +638,7 @@ fn adopt(dst: &mut Insert, src: Insert) {
     let most = loopcraft_project::TRACK_EQ_DB;
     dst.eq = src.eq.map(|band| within(band, -most, most, 0.0));
     dst.delay_ms = within(src.delay_ms, 0.0, loopcraft_project::MAX_TRACK_DELAY_MS, 0.0);
+    dst.bypass = src.bypass;
     dst.effects = src
         .effects
         .into_iter()
@@ -1191,6 +1198,28 @@ mod tests {
     }
 
     #[test]
+    fn a_tracks_effects_go_off_and_on_as_one_and_keep_their_own_switches() {
+        let mut s = Session::default();
+        s.execute("mixer.addEffect", &json!({"insert": 2, "kind": "delay"})).unwrap();
+        s.execute("mixer.addEffect", &json!({"insert": 2, "kind": "reverb"})).unwrap();
+        s.execute("mixer.effect", &json!({"insert": 2, "slot": 1, "enabled": false})).unwrap();
+        let plain = serde_json::to_string(&s.project.mixer[2]).unwrap();
+        assert!(!plain.contains("bypass"), "a track that is not bypassed is saved as it always was");
+        s.execute("mixer.set", &json!({"insert": 2, "effects": false})).unwrap();
+        let ins = &s.project.mixer[2];
+        assert!(ins.bypass && ins.effects[0].enabled && !ins.effects[1].enabled);
+        let read: Insert = serde_json::from_str(&serde_json::to_string(ins).unwrap()).unwrap();
+        assert!(read.bypass && read == *ins && serde_json::from_str::<Insert>(&plain).unwrap() != read);
+        s.execute("mixer.duplicate", &json!({"insert": 2, "to": 3})).unwrap();
+        assert!(s.project.mixer[3].bypass);
+        s.execute("mixer.set", &json!({"insert": 2, "effects": true})).unwrap();
+        assert!(!s.project.mixer[2].bypass && !s.project.mixer[2].effects[1].enabled);
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert!(s.project.mixer[2].bypass);
+        assert!(s.execute("mixer.set", &json!({"insert": 2, "effects": "loud"})).is_err());
+    }
+
+    #[test]
     fn a_track_state_is_copied_saved_and_loaded_without_its_routing() {
         let mut s = Session::default();
         let run = |s: &mut Session, id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
@@ -1521,6 +1550,18 @@ mod tests {
         assert_eq!(s.project.clips.iter().filter(|c| matches!(c.source, ClipSource::Automation { .. })).count(), 1);
         run(&mut s, "channel.remove", json!({"channel": 1}));
         assert!(automated(&s).is_empty());
+    }
+
+    #[test]
+    fn a_track_reaches_the_ones_its_sends_lead_to() {
+        let mut s = Session::default();
+        for (from, to) in [(1, 2), (2, 3)] {
+            s.execute("mixer.sidechain", &json!({"insert": from, "to": to, "on": true})).unwrap();
+        }
+        assert!(reaches(&s.project, 1, 3) && reaches(&s.project, 2, 3) && !reaches(&s.project, 3, 1) && !reaches(&s.project, 1, 4));
+        assert!(s.execute("mixer.sidechain", &json!({"insert": 3, "to": 1, "on": true})).is_err());
+        s.execute("mixer.send", &json!({"insert": 2, "to": 3, "level": 0})).unwrap();
+        assert!(!reaches(&s.project, 1, 3) && s.project.mixer[2].sends.is_empty());
     }
 
     #[test]

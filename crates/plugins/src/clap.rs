@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::time::Instant;
 
 use clap_sys::audio_buffer::clap_audio_buffer;
 use clap_sys::entry::clap_plugin_entry;
@@ -27,7 +28,7 @@ use clap_sys::ext::params::{
     CLAP_EXT_PARAMS, CLAP_PARAM_IS_AUTOMATABLE, CLAP_PARAM_IS_HIDDEN, CLAP_PARAM_IS_READONLY, CLAP_PARAM_IS_STEPPED, CLAP_PARAM_RESCAN_ALL, clap_host_params,
     clap_param_info, clap_plugin_params,
 };
-use clap_sys::ext::state::{CLAP_EXT_STATE, clap_plugin_state};
+use clap_sys::ext::state::{CLAP_EXT_STATE, clap_host_state, clap_plugin_state};
 use clap_sys::ext::thread_check::{CLAP_EXT_THREAD_CHECK, clap_host_thread_check};
 use clap_sys::factory::plugin_factory::{CLAP_PLUGIN_FACTORY_ID, clap_plugin_factory};
 use clap_sys::fixedpoint::{CLAP_BEATTIME_FACTOR, CLAP_SECTIME_FACTOR};
@@ -38,7 +39,11 @@ use clap_sys::stream::{clap_istream, clap_ostream};
 use clap_sys::version::{CLAP_VERSION, clap_version_is_compatible};
 use loopcraft_audio::hosted::{Change, Cycle, Note, Param, Plugin as Played, Saver, Touch, Transport};
 
+use crate::key::Key;
 use crate::{guard, main_thread};
+
+/// The most audio inputs of a plugin that a block names.
+const MOST_INPUTS: usize = 16;
 
 /// A plugin a file offers.
 #[derive(Clone, Debug)]
@@ -71,6 +76,17 @@ unsafe impl Sync for Library {}
 
 /// The files loaded now, by path: a second copy of one of their plugins shares the file.
 static LIBRARIES: Mutex<Vec<(PathBuf, Weak<Library>)>> = Mutex::new(Vec::new());
+
+/// The files a copy was ever made from, kept loaded until the program ends: closing a library can
+/// hang on its own unloading code (as `vst3::KEPT` says).
+static KEPT: Mutex<Vec<Arc<Library>>> = Mutex::new(Vec::new());
+
+fn keep(lib: &Arc<Library>) {
+    let mut kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
+    if lib._module.is_some() && !kept.iter().any(|held| Arc::ptr_eq(held, lib)) {
+        kept.push(lib.clone());
+    }
+}
 
 /// The text behind a C string the plugin gave; empty for none.
 ///
@@ -268,6 +284,9 @@ unsafe extern "C" fn host_extension(_host: *const clap_host, id: *const c_char) 
     if id == CLAP_EXT_PARAMS {
         return (&raw const PARAMS).cast();
     }
+    if id == CLAP_EXT_STATE {
+        return (&raw const STATE).cast();
+    }
     ptr::null()
 }
 
@@ -287,6 +306,12 @@ unsafe extern "C" fn host_request_callback(host: *const clap_host) {
 }
 
 unsafe extern "C" fn host_nothing(_host: *const clap_host) {}
+
+unsafe extern "C" fn state_dirty(_host: *const clap_host) {
+    crate::edited();
+}
+
+static STATE: clap_host_state = clap_host_state { mark_dirty: Some(state_dirty) };
 
 thread_local! {
     /// The thread is rendering audio: what CLAP's thread check asks.
@@ -360,6 +385,8 @@ pub struct Instance {
     pub name: String,
     /// Channels of its main input and output, read as it was set up (0: none).
     ins: usize,
+    /// Channels of each input after the main one.
+    sides: Vec<usize>,
     outs: usize,
     /// The exception code of the crash that stopped it; 0 while it runs.
     crashed: AtomicU32,
@@ -477,6 +504,7 @@ impl Instance {
             data: ManuallyDrop::new(data),
             name,
             ins: 2,
+            sides: Vec::new(),
             outs: 2,
             crashed: AtomicU32::new(0),
             active: AtomicBool::new(false),
@@ -492,6 +520,7 @@ impl Instance {
             log::warn!("{} did not take its saved state: it starts from its defaults", made.name);
         }
         (made.ins, made.outs) = made.channels(ports);
+        made.sides = made.other_inputs(ports);
         made.params = made.read_params(params)?;
         let max = u32::try_from(max_block).unwrap_or(u32::MAX);
         // SAFETY: an initialised plugin, not active yet.
@@ -521,8 +550,7 @@ impl Instance {
         guard::call(|| f(plugin)).map_err(|code| {
             self.crashed.store(code, Ordering::Release);
             self.lib.crashed.store(code, Ordering::Release);
-            log::error!("{} was stopped after {}", self.name, guard::describe(code));
-            format!("{} was stopped after {}", self.name, guard::describe(code))
+            guard::stopped(&self.name, code)
         })
     }
 
@@ -584,6 +612,22 @@ impl Instance {
             .unwrap_or(0)
         };
         (count(true), count(false))
+    }
+
+    /// Channels of each input after the main one, all of which a block has to name. Main thread, inactive.
+    fn other_inputs(&self, ports: *const clap_plugin_audio_ports) -> Vec<usize> {
+        // SAFETY: as in `channels`.
+        self.call(|plugin| unsafe {
+            let Some(ports) = ports.as_ref() else { return Vec::new() };
+            let count = ports.count.map_or(0, |count| count(plugin, true)).min(MOST_INPUTS as u32);
+            (1..count)
+                .map(|i| {
+                    let mut info: clap_audio_port_info = std::mem::zeroed();
+                    if ports.get.is_some_and(|get| get(plugin, i, true, &mut info)) { (info.channel_count as usize).min(64) } else { 0 }
+                })
+                .collect()
+        })
+        .unwrap_or_default()
     }
 
     /// Its state as it saves it. Main thread.
@@ -826,6 +870,8 @@ impl Drop for Instance {
 /// A copy of a CLAP plugin as the render plays it.
 pub struct Clap {
     instance: Option<Arc<Instance>>,
+    /// When it was made: it is given time to settle before it is taken down.
+    made: Instant,
     handle: u64,
     instrument: bool,
     processing: bool,
@@ -840,6 +886,8 @@ pub struct Clap {
     values: Vec<clap_event_param_value>,
     /// The sound handed to an effect, and room for channels past the two the render has.
     input: Vec<Vec<f32>>,
+    /// Its other inputs: the first of an effect's is its sidechain, the rest are silent.
+    sides: Vec<Key>,
     extra: Vec<Vec<f32>>,
     in_ptrs: Vec<*mut f32>,
     out_ptrs: Vec<*mut f32>,
@@ -855,6 +903,7 @@ pub fn load(path: &Path, id: &str, state: &[u8], rate: f32, max_block: usize) ->
     let (path, id, state) = (path.to_path_buf(), id.to_string(), state.to_vec());
     main_thread::run(move || {
         let lib = Library::open(&path)?;
+        keep(&lib);
         let instrument = lib.plugins.iter().find(|d| d.id == id).is_some_and(|d| d.instrument);
         let instance = Instance::new(&lib, &id, &state, rate, max_block)?;
         Ok(Box::new(Clap::new(instance, instrument, max_block)) as Box<dyn Played>)
@@ -864,12 +913,14 @@ pub fn load(path: &Path, id: &str, state: &[u8], rate: f32, max_block: usize) ->
 impl Clap {
     fn new(instance: Instance, instrument: bool, max_block: usize) -> Clap {
         let (ins, outs) = (instance.ins, instance.outs);
+        let sides = instance.sides.iter().map(|channels| Key::new(*channels, max_block)).collect();
         let handle = NEXT.fetch_add(1, Ordering::Relaxed);
         let instance = Arc::new(instance);
         INSTANCES.lock().unwrap_or_else(PoisonError::into_inner).push((handle, Arc::downgrade(&instance)));
         let room = |n: usize| (0..n).map(|_| vec![0.0; max_block]).collect::<Vec<_>>();
         Clap {
             instance: Some(instance),
+            made: Instant::now(),
             handle,
             instrument,
             processing: false,
@@ -881,6 +932,7 @@ impl Clap {
             pending: Vec::with_capacity(512),
             values: Vec::with_capacity(512),
             input: room(ins),
+            sides,
             extra: room(outs.saturating_sub(2)),
             in_ptrs: Vec::with_capacity(ins),
             out_ptrs: Vec::with_capacity(outs),
@@ -1080,16 +1132,21 @@ impl Played for Clap {
             latency: 0,
             constant_mask: 0,
         };
-        let audio_in = buffer(&mut self.in_ptrs, ins);
+        let mut audio_in: [clap_audio_buffer; MOST_INPUTS] = [buffer(&mut Vec::new(), 0); MOST_INPUTS];
+        audio_in[0] = buffer(&mut self.in_ptrs, ins);
+        for (named, side) in audio_in.iter_mut().skip(1).zip(&mut self.sides) {
+            let channels = side.channels();
+            *named = buffer(side.ready(), channels);
+        }
         let mut audio_out = buffer(&mut self.out_ptrs, declared.min(outs));
         let transport = transport_of(transport);
         let process = clap_process {
             steady_time: self.steady,
             frames_count: frames as u32,
             transport: &transport,
-            audio_inputs: &audio_in,
+            audio_inputs: audio_in.as_ptr(),
             audio_outputs: &mut audio_out,
-            audio_inputs_count: u32::from(ins > 0),
+            audio_inputs_count: if ins > 0 { 1 + self.sides.len() as u32 } else { 0 },
             audio_outputs_count: u32::from(declared > 0),
             in_events: &events_in,
             out_events: &NO_EVENTS_OUT,
@@ -1146,6 +1203,16 @@ impl Played for Clap {
         self.instance.as_ref().map_or(0, |instance| instance.latency.load(Ordering::Acquire) as usize)
     }
 
+    fn takes_key(&self) -> bool {
+        !self.instrument && self.sides.first().is_some_and(|side| side.channels() > 0)
+    }
+
+    fn key(&mut self, l: &[f32], r: &[f32]) {
+        if let Some(side) = self.sides.first_mut() {
+            side.hand(l, r);
+        }
+    }
+
     fn params(&self) -> Vec<Param> {
         self.instance.as_ref().map_or_else(Vec::new, |instance| instance.params.iter().map(|(p, _)| p.clone()).collect())
     }
@@ -1164,7 +1231,7 @@ impl Drop for Clap {
         // whatever the processing state. Deactivated and destroyed on the main thread, where CLAP
         // wants it.
         if let Some(instance) = self.instance.take() {
-            main_thread::post(move || drop(instance));
+            main_thread::retire(self.made, instance, |instance| instance.close_editor());
         }
     }
 }

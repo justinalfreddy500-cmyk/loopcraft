@@ -112,7 +112,7 @@ impl Report {
                 }
             }
             if hosted.state.len() > MAX_STATE {
-                hosted.state.clear();
+                hosted.state = Default::default();
                 self.say("a plugin's saved state past the most a project keeps was dropped: it starts from its defaults", 1);
             }
         }

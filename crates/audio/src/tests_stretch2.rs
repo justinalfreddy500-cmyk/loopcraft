@@ -355,3 +355,70 @@ fn sound_cost() {
         println!("4 s reverb, fading all the time {fading}: {share:.2}% of real time, the slowest 64-frame block {:.0} us", worst * 1e6);
     }
 }
+
+/// A sampler with the clicks and `set`, its sample played as an audio clip.
+fn treated(set: &[(usize, f32)]) -> (Project, Arc<SampleBank>) {
+    let (mut p, bank) = song(1.0, None);
+    let plugin = &mut p.channels.last_mut().unwrap().plugin;
+    for &(param, value) in [(sampler::STRETCH, 0.0)].iter().chain(set) {
+        assert!(plugin.set(param, value));
+    }
+    (p, bank)
+}
+
+#[test]
+fn a_treated_sample_plays_a_copy_and_an_untreated_one_itself() {
+    let out = |set: &[(usize, f32)]| {
+        let (p, bank) = treated(set);
+        render_offline(Arc::new(p), bank, SR, PlayMode::Song, 0.0).channels
+    };
+    let plain = out(&[]);
+    // What is off changes nothing, and no copy is made for it.
+    let idle = [(sampler::RING_FREQ, 90.0), (sampler::PRE_RES, 0.9), (sampler::REVERB_TYPE, 1.0)];
+    let (p, bank) = treated(&idle);
+    assert!(Stretched::default().fits(&p, &bank) && out(&idle) == plain);
+    // Upside down is the same sound with every sample turned over.
+    let turned = out(&[(sampler::POLARITY, 1.0)]);
+    assert!(plain[0].iter().any(|x| x.abs() > 0.1) && plain[0].iter().zip(&turned[0]).all(|(a, b)| (a + b).abs() < 1e-6));
+    // Faded out, the last beats are softer than the first; the clicks stay where they are.
+    let faded = AudioBuffer { sample_rate: SR, channels: out(&[(sampler::FADE_OUT, 1.0)]) };
+    let (half, whole) = (faded.frames() / 2, faded.frames());
+    assert!(rms(&faded.channels[0][..half]) > 2.0 * rms(&faded.channels[0][half..whole]));
+    // Stretched as well as treated: the beats are on the grid of the project's tempo, and upside down.
+    let set = [(sampler::STRETCH, 1.0), (sampler::POLARITY, 1.0)];
+    let (p, bank) = treated(&set);
+    assert!(off_the_grid(&render_offline(Arc::new(p), bank, SR, PlayMode::Song, 0.0), &song(1.0, None).0) < 0.001);
+    let straight = out(&set[..1]);
+    assert!(straight[0].iter().zip(&out(&set)[0]).all(|(a, b)| (a + b).abs() < 1e-3));
+}
+
+#[test]
+fn a_treatment_is_one_copy_until_it_changes() {
+    let (mut p, bank) = treated(&[(sampler::BOOST, 0.5)]);
+    let made = Stretched::build(&p, &bank, &Stretched::default());
+    let plugin = p.channels.last().unwrap().plugin.clone();
+    let copy = made.get(&plugin, &bank, p.tempo).unwrap().clone();
+    assert!(made.fits(&p, &bank) && copy.frames() == bank["clicks"].frames());
+    // A stretch of the clip's own is of the treated sample, and leaves the channel's copy as it is.
+    p.clips[0].audio.stretch = 2.0;
+    let both = Stretched::build(&p, &bank, &made);
+    assert!(!made.fits(&p, &bank) && Arc::ptr_eq(both.get(&plugin, &bank, p.tempo).unwrap(), &copy));
+    let longer = both.own(&plugin, &bank, &p.clips[0].audio, p.tempo).unwrap();
+    assert!(longer.frames() > copy.frames() * 19 / 10);
+    // While the next copy is made, the last one plays.
+    let mut louder = plugin.clone();
+    assert!(louder.set(sampler::BOOST, 0.9));
+    assert!(Arc::ptr_eq(made.get(&louder, &bank, p.tempo).unwrap(), &copy));
+}
+
+#[test]
+fn a_track_with_its_effects_off_sounds_as_one_without_any() {
+    let (mut p, bank) = song(1.0, None);
+    let to = p.channels.last().unwrap().insert;
+    let out = |p: &Project| render_offline(Arc::new(p.clone()), bank.clone(), SR, PlayMode::Song, 0.0).channels;
+    let plain = out(&p);
+    p.mixer[to].effects.push(EffectSlot { plugin: Plugin::new(PluginKind::Distortion), ..EffectSlot::default() });
+    assert!(out(&p) != plain);
+    p.mixer[to].bypass = true;
+    assert!(out(&p) == plain);
+}

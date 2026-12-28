@@ -119,7 +119,15 @@ The box above the rows then shows **All**, **Unsorted** or one group at a time.
 **+** under the rows lists the instruments; so does the **Add** menu. You can also drag an
 instrument or a sound from the [browser](browser.md) onto the rack.
 
+Its first group, **Drums**, adds one drum at a time: Kick, Snare, Clap, Closed Hat, Open Hat, Tom,
+Rimshot, Cowbell or Cymbal. Each is a [Drum Synth](instruments.md#drum-synth) channel of that name on
+the first free mixer track; a second kick is called Kick 2. Its window changes the sound.
+
 ## Channel settings
+
+At the head of every instrument window, beside the arrow, are the channel's light (click to mute it),
+its **PAN** and **VOL**, its **PITCH** in semitones and in cents, and the mixer **TRACK** it plays to: the
+same controls as in its row, and the same pitch as **Transpose** and **Fine** below.
 
 Every instrument window has a **CHANNEL** bar. Click it to show the settings every channel has,
 whatever its instrument.

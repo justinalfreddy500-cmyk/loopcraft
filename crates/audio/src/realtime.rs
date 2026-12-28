@@ -1,10 +1,12 @@
 //! What keeps the audio callback from waiting and from allocating.
 //!
-//! **The callback never waits.** [`Callback::fill`] takes the renderer only when it is free, or
-//! comes free within the moment a short hold lasts. While something else keeps holding it, the
-//! callback fades what it last played to silence and counts the block ([`Load::contended`]); the
-//! song picks up where it was, faded back in. So everything else keeps its hold short: no work is
-//! done under the lock that can be done before or after it.
+//! **The callback waits only for as long as it has.** [`Callback::fill`] takes the renderer when it
+//! is free, or comes free in the part of the block that rendering it leaves over ([`PATIENCE`]).
+//! While something else keeps holding it past that, the callback fades what it last played to
+//! silence and counts the block ([`Load::contended`]); the song picks up where it was, faded back
+//! in. Everything else keeps its hold short all the same: no work is done under the lock that can
+//! be done before or after it. What the wait is for is a holder that the system puts off its
+//! processor in the middle of a short hold, on a computer that is busy with something else.
 //!
 //! **A change is made ready before the renderer is held.** Whoever changes the project or the
 //! sample rate reads a [`Basis`] (one short hold), has it make what the change needs (no hold:
@@ -21,6 +23,7 @@ use std::sync::{Arc, Mutex, TryLockError};
 
 use loopcraft_project::{Bars, ClipSource, EffectSlot, Plugin, PluginKind, Project, Target};
 
+use crate::crew::{Player, Strip};
 use crate::fx::{FxChain, kinds};
 use crate::more::Envelope;
 use crate::pdc::{Pdc, Plan};
@@ -40,6 +43,11 @@ const FADE: usize = 64;
 /// some tens of microseconds, which outlasts every hold that only reads, sets or swaps. Without
 /// it each of those, however short, would cost a block whenever it fell on the callback's start.
 const SPINS: usize = 2000;
+/// How long it then waits, letting other threads on: as shares of the time the block plays for,
+/// the most, and what is kept over for rendering it on top of what the blocks before took.
+const PATIENCE: (f64, f64) = (0.5, 0.25);
+/// The most it asks again however slowly the host's clock moves: one that stands never ends a wait.
+const YIELDS: usize = 1 << 17;
 
 /// (pattern, local range start and end, local→song shift, performance lane from 1, or 0 for the
 /// song's, arrangement clip index, local bounds of the whole placement or launched pass).
@@ -61,12 +69,16 @@ pub(crate) struct Scratch {
     /// For each channel of the rack, how many layers down the nearest that what it plays waits
     /// on lies ([`crate::deferring`]).
     pub defers: Vec<u8>,
+    /// What the threads of a crew are lent ([`crate::crew`]): a slot per insert, and one with room
+    /// for the notes and the sound of a block per installed instrument.
+    pub strips: Vec<Mutex<Strip>>,
+    pub players: Vec<Mutex<Player>>,
     /// Where the meters go ([`Renderer::peaks`]).
     peaks: Vec<[f32; 2]>,
 }
 
 impl Scratch {
-    fn new(inserts: usize, block: usize, (spans, slides, channels): (usize, usize, usize)) -> Self {
+    fn new(inserts: usize, block: usize, (spans, slides, channels, players): Bounds) -> Self {
         let block = if inserts <= MAX_READY_INSERTS { block } else { 0 };
         let sides = || (0..inserts).map(|_| [Vec::with_capacity(block), Vec::with_capacity(block)]).collect();
         Scratch {
@@ -77,19 +89,26 @@ impl Scratch {
             spans: Vec::with_capacity(spans),
             slides: Vec::with_capacity(slides),
             defers: Vec::with_capacity(channels),
+            strips: (0..inserts).map(|_| Mutex::default()).collect(),
+            players: (0..players).map(|_| Mutex::new(Player::with_room(crate::MAX_VOICES, block))).collect(),
             peaks: Vec::with_capacity(inserts),
         }
     }
 }
 
+/// How many spans, slides, channels and installed instruments a [`Scratch`] has room for.
+type Bounds = (usize, usize, usize, usize);
+
 /// The most spans and slides one stretch of playback finds in `project`: a span per clip, and in
-/// each the slide notes of its pattern; and the channels of its rack. Rounded up, so that not
+/// each the slide notes of its pattern; the channels of its rack and the installed
+/// instruments among them. Rounded up, so that not
 /// every new clip or channel asks for new scratch.
-fn bounds(project: &Project) -> (usize, usize, usize) {
+fn bounds(project: &Project) -> Bounds {
     let round = |n: usize| n.min(MAX_READY).next_power_of_two();
     let spans = project.clips.len().max(1);
     let slides = project.patterns.iter().map(|p| p.notes.values().flatten().filter(|n| n.slide).count()).max().unwrap_or(0);
-    (round(spans), round(spans.saturating_mul(slides)), round(project.channels.len().max(1)))
+    let players = project.channels.iter().filter(|ch| ch.plugin.kind == PluginKind::HostedInstrument).count();
+    (round(spans), round(spans.saturating_mul(slides)), round(project.channels.len().max(1)), if players == 0 { 0 } else { round(players) })
 }
 
 /// The controllers (Peak and Envelope) of `project` that are linked to something, on or off (an
@@ -228,7 +247,7 @@ impl Live {
         self.driven.clear();
         for (insert, slot, _, (base, amount), _) in controllers(stored) {
             let level = fx.get(insert).and_then(|chain| chain.level(slot));
-            let live = self.project.mixer.get(insert).and_then(|live| live.effects.get(slot)).filter(|live| live.enabled);
+            let live = self.project.mixer.get(insert).filter(|live| !live.bypass).and_then(|live| live.effects.get(slot)).filter(|live| live.enabled);
             let value = level.zip(live).map(|(level, live)| live.plugin.get(base) + live.plugin.get(amount) * level).filter(|value| value.is_finite());
             if self.driven.len() < self.driven.capacity() {
                 self.driven.push(value);
@@ -281,7 +300,7 @@ pub struct Basis {
     /// scratch holds, and the spans, slides and channels it has room for.
     inserts: usize,
     block: usize,
-    bounds: (usize, usize, usize),
+    bounds: Bounds,
     /// The channels the renderer has room to remember the pitches of ([`crate::Struck`]).
     struck: usize,
 }
@@ -417,7 +436,7 @@ impl Basis {
             if kept { FxChain::default() } else { FxChain::new(now, rate) }
         };
         let bounds = bounds(project);
-        let grown = inserts != self.inserts || bounds.0 > self.bounds.0 || bounds.1 > self.bounds.1 || bounds.2 > self.bounds.2;
+        let grown = inserts != self.inserts || bounds.0 > self.bounds.0 || bounds.1 > self.bounds.1 || bounds.2 > self.bounds.2 || bounds.3 > self.bounds.3;
         // The delays keep what they hold while they are the same ones: a change of any effect's
         // delay, of the routing between delayed tracks or of the rate makes them anew, empty.
         let plan = Plan::of(project, rate, hosts);
@@ -471,7 +490,7 @@ impl Renderer {
             rate: self.sample_rate,
             inserts: self.mix.bufs.len(),
             block: self.mix.bufs.first().map_or(0, |sides| sides[0].capacity()).max(MIN_BLOCK),
-            bounds: (self.mix.spans.capacity(), self.mix.slides.capacity(), self.mix.defers.capacity()),
+            bounds: (self.mix.spans.capacity(), self.mix.slides.capacity(), self.mix.defers.capacity(), self.mix.players.len()),
             struck: self.struck.capacity(),
         }
     }
@@ -612,7 +631,10 @@ impl Renderer {
             + mix.waiting.capacity()
             + mix.spans.capacity()
             + mix.slides.capacity()
-            + mix.defers.capacity();
+            + mix.defers.capacity()
+            + mix.strips.capacity()
+            + mix.players.capacity()
+            + mix.players.iter().map(|player| player.lock().map_or(0, |player| player.held())).sum::<usize>();
         let notes = self.voices.capacity()
             + self.carried.capacity()
             + self.events.capacity()
@@ -661,13 +683,25 @@ pub struct Callback {
     missed: bool,
     /// Blocks not rendered that the renderer has not been told of yet.
     contended: u32,
+    /// The renderer's rate and how much of a block's time rendering takes, as of the last block
+    /// (0 before the first): how long the next may wait is worked out from them.
+    rate: f32,
+    load: f32,
 }
 
 impl Callback {
-    /// Fills interleaved stereo `out` and never waits longer than `SPINS` tries. `clock` reads the host's clock in seconds
-    /// (the engine has none), for the load the renderer reports.
+    /// Fills interleaved stereo `out`, waiting for the renderer no longer than the block has time
+    /// for ([`PATIENCE`]). `clock` reads the host's clock in seconds (the engine has none), for that
+    /// and for the load the renderer reports.
     pub fn fill(&mut self, renderer: &Mutex<Renderer>, out: &mut [f32], mut clock: impl FnMut() -> f64) {
         let started = clock();
+        let frames = out.len() / 2;
+        let patience = if self.rate > 0.0 {
+            let (most, kept) = PATIENCE;
+            frames as f64 / f64::from(self.rate) * (1.0 - kept - f64::from(self.load)).clamp(0.0, most)
+        } else {
+            0.0
+        };
         let mut spins = 0;
         let free = loop {
             match renderer.try_lock() {
@@ -678,10 +712,13 @@ impl Callback {
                     spins += 1;
                     std::hint::spin_loop();
                 }
+                Err(TryLockError::WouldBlock) if spins < SPINS + YIELDS && clock() - started < patience => {
+                    spins += 1;
+                    std::thread::yield_now();
+                }
                 Err(TryLockError::WouldBlock) => break None,
             }
         };
-        let frames = out.len() / 2;
         // A block shorter than the fade is all the fade there is: it still ends where it should.
         let ramp = |i: usize| (i as f32 / FADE.min(frames).max(1) as f32).min(1.0);
         match free {
@@ -689,6 +726,7 @@ impl Callback {
                 renderer.render(out);
                 renderer.load.contended = renderer.load.contended.saturating_add(std::mem::take(&mut self.contended));
                 renderer.took(clock() - started, frames);
+                (self.rate, self.load) = (renderer.sample_rate(), renderer.load.average);
                 drop(renderer);
                 if std::mem::take(&mut self.missed) {
                     for (i, frame) in out.as_chunks_mut::<2>().0.iter_mut().take(FADE).enumerate() {

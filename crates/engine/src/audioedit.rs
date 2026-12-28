@@ -870,7 +870,7 @@ fn write(s: &mut Session, i: usize, pad: usize, out: AudioBuffer, moved: bool, l
 
 /// The name an edit of the file `sample` goes by, without its number: an edit of an edit keeps
 /// the first name.
-fn edit_stem(sample: &str) -> &str {
+pub(crate) fn edit_stem(sample: &str) -> &str {
     let stem = Path::new(sample).file_stem().and_then(|n| n.to_str()).filter(|n| !n.is_empty()).unwrap_or("Sample");
     match stem.rsplit_once(" edit ") {
         Some((base, n)) if !base.is_empty() && n.parse::<u32>().is_ok() => base,

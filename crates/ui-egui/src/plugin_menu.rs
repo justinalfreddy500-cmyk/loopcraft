@@ -96,6 +96,19 @@ pub(crate) fn entries(insert: Option<usize>) -> Vec<(&'static str, Vec<Entry>)> 
     out
 }
 
+/// The drums one by one, first in the rack's menu: each a channel of its own, as FL Studio's rack adds them.
+fn drums() -> Vec<Entry> {
+    let kind = loopcraft_project::PluginKind::DrumSynth;
+    let entry = |drum: &&str| Entry {
+        name: (*drum).to_string(),
+        command: "channel.add",
+        params: json!({"kind": kind.id(), "drum": drum}),
+        favorite: true,
+        which: Value::Null,
+    };
+    loopcraft_engine::drums().iter().map(entry).collect()
+}
+
 /// A five-pointed star, filled for a favourite.
 fn star(painter: &egui::Painter, centre: Pos2, filled: bool, colour: Color32) {
     let points: Vec<Pos2> = (0..10_u8)
@@ -131,7 +144,8 @@ pub(crate) fn show(app: &mut LoopcraftApp, ctx: &egui::Context) {
     // A search looks through every plugin, as the whole list does.
     let everything = menu.all || !query.is_empty();
     let mut rows = Vec::new();
-    for (category, list) in entries(menu.insert) {
+    let single = menu.insert.is_none().then(|| ("Drums", drums()));
+    for (category, list) in single.into_iter().chain(entries(menu.insert)) {
         let found: Vec<_> = list.into_iter().filter(|e| (everything || e.favorite) && e.name.to_lowercase().contains(&query)).collect();
         if found.is_empty() {
             continue;
@@ -206,7 +220,7 @@ pub(crate) fn show(app: &mut LoopcraftApp, ctx: &egui::Context) {
                                             response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &entry.name));
                                             // The star is a button of its own, over the start of the row.
                                             let mut on_star = false;
-                                            if everything {
+                                            if everything && !entry.which.is_null() {
                                                 let zone = egui::Rect::from_min_size(rect.min, Vec2::new(STAR, ROW));
                                                 let id = ui.id().with(("star", entry.command, &entry.name));
                                                 let tapped = ui.interact(zone, id, Sense::click());

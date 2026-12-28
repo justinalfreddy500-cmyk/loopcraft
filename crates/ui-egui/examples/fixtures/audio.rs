@@ -99,7 +99,7 @@ impl AudioRecorder for Recorder {
         let peak = std::mem::take(&mut state.peak);
         match &state.monitored {
             Some(to) => {
-                to.ring.push(state.monitor_level, state.monitor_level);
+                to.inputs.iter().for_each(|input| input.ring.push(state.monitor_level, state.monitor_level));
                 peak.max(state.monitor_level)
             }
             None => peak,

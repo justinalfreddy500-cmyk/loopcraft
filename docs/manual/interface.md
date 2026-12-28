@@ -102,6 +102,7 @@ the size of the app window. Drag the divider between them to resize the column.
 - Tiled, the keys at the right of a window's title bar **float** it, **minimise** it to its title
   bar and **close** it; double-click a title bar to **maximise** the window in the workspace, and
   again to put it back. A floating window can be moved anywhere; the same key docks it again.
+- The channel rack, the mixer and the piano roll float over the desk each time LoopCraft starts.
 - Double-click a pattern clip in the playlist, or a pattern in the list beside it, to open that
   pattern in the piano roll, or in the channel rack when the rack can show it as steps (see
   [Playlist](playlist.md#layout)).
@@ -196,7 +197,7 @@ The Options menu opens the settings window on one of five tabs.
 
 | Tab | What is there |
 |---|---|
-| Audio | Output device, input device, buffer size, sample rate, **Metronome destination**, **Test tone**, **Rescan devices** |
+| Audio | Input device (automatic: the same as the output) and, under it, output device (**Automatic (best driver)**: the ASIO driver of the audio interface that is connected, else the system's device), buffer size, sample rate, **Multithreaded generator processing**, **Multithreaded mixer processing**, **Metronome destination**, **Test tone**, **Rescan devices** |
 | MIDI | Input ports to listen to, **Incoming MIDI** (the latest messages from them), **Program change**, the output port, **Rescan devices** |
 | General | Interface scale, how often the recovery copy is written, tempo of new projects, typing keyboard, metronome and its sound (Beep, Wood, Cowbell or Tick), reopen the last project on start, show the welcome window on start, **High contrast**, **Reduce motion** (interface scale, high contrast and reduce motion can each follow the system: see [Seeing](#seeing)) |
 | Keyboard | Every command with its shortcut |

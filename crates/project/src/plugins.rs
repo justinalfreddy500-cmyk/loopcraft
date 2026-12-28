@@ -111,6 +111,35 @@ pub mod sampler {
     pub const VEL_VOLUME: usize = 49;
     /// 0 linear, 1 cubic (four points, Hermite).
     pub const INTERPOLATION: usize = 50;
+    /// What is done to the whole sample before it plays, into a copy of it (the sample's file is
+    /// left alone): its offset taken out, brought to full scale, turned upside down, moved from
+    /// the left to the right along its length, its sides exchanged.
+    pub const REMOVE_DC: usize = 51;
+    pub const NORMALIZE: usize = 52;
+    pub const POLARITY: usize = 53;
+    pub const FADE_STEREO: usize = 54;
+    pub const SWAP_STEREO: usize = 55;
+    /// Shares of the region that fade in and out, and how loud its ends may be and still be silenced.
+    pub const FADE_IN: usize = 56;
+    pub const FADE_OUT: usize = 57;
+    pub const TRIM: usize = 58;
+    /// Drive into a soft ceiling, peaks cut off, and the tone: -1 bass to 1 treble.
+    pub const BOOST: usize = 59;
+    pub const CLIP: usize = 60;
+    pub const EQ: usize = 61;
+    /// Ring modulation: how much, and at what frequency in Hz.
+    pub const RING_MIX: usize = 62;
+    pub const RING_FREQ: usize = 63;
+    /// A low-pass over the whole sample, beside the one that follows each note ([FILTER]).
+    pub const PRE_CUT: usize = 64;
+    pub const PRE_RES: usize = 65;
+    /// 0 a small room (A), 1 a large one (B), and how much of it.
+    pub const REVERB_TYPE: usize = 66;
+    pub const REVERB: usize = 67;
+    /// Holds the left (-1) or the right (1) back, which makes a mono sample wide.
+    pub const STEREO_DELAY: usize = 68;
+    /// Bends the pitch at the start: 1 falls into the note, -1 rises to it.
+    pub const POGO: usize = 69;
 
     /// The length of an LFO cycle in beats, by [`LFO_SYNC`] (0 = in Hz).
     pub const LFO_BEATS: [f32; 8] = [0.0, 16.0, 8.0, 4.0, 2.0, 1.0, 0.5, 0.25];
@@ -648,6 +677,25 @@ const SAMPLER: &[ParamDesc] = &[
     p("crossfade", "Crossfade (ms)", 0.0, 500.0, 0.0),
     p("vel_volume", "Vel > volume", 0.0, 1.0, 1.0),
     choice("interpolation", "Interpolation", &["Linear", "Cubic"], 0.0),
+    choice("remove_dc", "Remove DC", OFF_ON, 0.0),
+    choice("normalize", "Normalize", OFF_ON, 0.0),
+    choice("polarity", "Reverse polarity", OFF_ON, 0.0),
+    choice("fade_stereo", "Fade stereo", OFF_ON, 0.0),
+    choice("swap_stereo", "Swap stereo", OFF_ON, 0.0),
+    p("fade_in", "Fade in", 0.0, 1.0, 0.0),
+    p("fade_out", "Fade out", 0.0, 1.0, 0.0),
+    p("trim", "Trim", 0.0, 1.0, 0.0),
+    p("boost", "Boost", 0.0, 1.0, 0.0),
+    p("clip", "Clip", 0.0, 1.0, 0.0),
+    p("eq", "EQ", -1.0, 1.0, 0.0),
+    p("ring_mix", "RM mix", 0.0, 1.0, 0.0),
+    p("ring_freq", "RM freq (Hz)", 20.0, 5000.0, 440.0),
+    p("pre_cut", "Cut", 0.0, 1.0, 1.0),
+    p("pre_res", "Res", 0.0, 1.0, 0.0),
+    choice("reverb_type", "Reverb type", &["A", "B"], 0.0),
+    p("reverb", "Reverb", 0.0, 1.0, 0.0),
+    p("stereo_delay", "Stereo delay", -1.0, 1.0, 0.0),
+    p("pogo", "Pogo", -1.0, 1.0, 0.0),
 ];
 
 /// The sampler's pages: what it plays, then how it shapes it.
@@ -680,6 +728,9 @@ const SAMPLER_PAGES: &[Page] = {
         ("Filter", &[FILTER, CUTOFF, RESONANCE, KEY_TRACK, VEL_CUTOFF, FILTER_ENV, FILTER_ATTACK, FILTER_DECAY, FILTER_SUSTAIN, FILTER_RELEASE]),
         ("LFO", &[LFO_SHAPE, LFO_RATE, LFO_SYNC, LFO_RUN, LFO_DELAY, LFO_FADE, LFO_PITCH, LFO_CUTOFF, LFO_VOLUME, LFO_PAN]),
         ("Pitch", &[TUNE, PITCH, PITCH_ENV, PITCH_DECAY, DETUNE, VEL_PITCH]),
+        // Worked out once for the whole sample, not note by note.
+        ("Shape", &[REMOVE_DC, NORMALIZE, POLARITY, FADE_STEREO, SWAP_STEREO, FADE_IN, FADE_OUT, TRIM]),
+        ("Effects", &[BOOST, CLIP, EQ, RING_MIX, RING_FREQ, PRE_CUT, PRE_RES, REVERB_TYPE, REVERB, STEREO_DELAY, POGO]),
     ]
 };
 

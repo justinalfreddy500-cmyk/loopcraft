@@ -20,11 +20,13 @@ pub mod audioedit;
 pub mod autoedit;
 pub mod autosave;
 pub mod bounce;
+pub mod capture;
 pub mod catalog;
 mod chansettings;
 mod chanstate;
 mod colorlink;
 mod clipcursor;
+mod clipmenu;
 pub mod clips;
 mod commands;
 pub mod composer;
@@ -53,6 +55,7 @@ pub mod songs;
 pub mod steps;
 mod stretch;
 pub mod surface;
+pub mod takes;
 pub mod templates;
 pub mod tempolane;
 pub mod userpresets;
@@ -60,8 +63,8 @@ pub mod views;
 pub mod workspace;
 
 pub use chanstate::CHANNEL_STATE_EXTENSION;
-pub use commands::{Command, PLAYLIST_GRID};
-pub use routing::{MAX_INSERTS, MIXER_STATE_EXTENSION, MixerLayout};
+pub use commands::{Command, PLAYLIST_GRID, drums};
+pub use routing::{MAX_INSERTS, MIXER_STATE_EXTENSION, MixerLayout, reaches};
 
 /// Every command, assembled once from the modules that define them. To add a group of commands,
 /// write a module with its own `pub const COMMANDS: &[Command]` (using the `pub(crate)` helpers in
@@ -75,6 +78,7 @@ pub static COMMANDS: std::sync::LazyLock<Vec<Command>> = std::sync::LazyLock::ne
         arrange::COMMANDS,
         arrangements::COMMANDS,
         clips::COMMANDS,
+    clipmenu::COMMANDS,
         presets::COMMANDS,
         recording::COMMANDS,
         recopts::COMMANDS,
@@ -309,7 +313,7 @@ impl Held {
 /// pattern does not list. Kept true of every project a session holds, so that a command which
 /// only looked at a channel's notes, or took the last of them away, leaves the project as one
 /// that never had them.
-fn prune(project: &mut Arc<Project>) {
+fn prune(project: &mut Arc<Project>, uids: &std::collections::BTreeSet<u64>) {
     if project.patterns.iter().any(|pattern| pattern.notes.values().any(Vec::is_empty)) {
         for pattern in &mut Arc::make_mut(project).patterns {
             pattern.notes.retain(|_, notes| !notes.is_empty());
@@ -317,7 +321,7 @@ fn prune(project: &mut Arc<Project>) {
     }
     // A copied plugin plays a copy of its own.
     if !project.uids_given() {
-        Arc::make_mut(project).give_uids();
+        Arc::make_mut(project).give_uids_beside(uids);
     }
 }
 
@@ -340,6 +344,10 @@ pub struct Session {
     /// track, as the history keeps projects, not where each track went.
     undo: Vec<HistoryStep>,
     redo: Vec<HistoryStep>,
+    /// Every uid an installed plugin has had here, in this project or one before it: a plugin that
+    /// comes in gets another, as a copy loaded under its uid would play in its place, in the state
+    /// that one is in.
+    plugin_uids: std::collections::BTreeSet<u64>,
     /// Session-only pattern identities, shared with history until the pattern order changes.
     pattern_ids: Arc<Vec<u64>>,
     /// How many times playlist tracks have been put elsewhere: by a command (insert, delete,
@@ -370,6 +378,8 @@ pub struct Session {
     /// Saved preference and its track instance, retained while deletion can be undone.
     metronome_insert: Option<(i32, u64)>,
     monitor_insert: Option<(i32, u64)>,
+    /// The rings the live inputs heard so far are handed over in ([`Session::monitor_ring`]).
+    monitor_rings: Vec<(loopcraft_project::TrackInput, Arc<loopcraft_audio::MonitorRing>)>,
     /// The mixer tracks in the order the project's file has them (as opened or last saved), by
     /// instance: the click's saved slot counts in this order, so a revert finds its track.
     saved_mixer: Vec<u64>,
@@ -439,13 +449,18 @@ impl Session {
     pub fn new(mut project: Project) -> Self {
         autoedit::restore_placement_modes(&mut project);
         let mut project = Arc::new(project);
-        prune(&mut project);
+        prune(&mut project, &Default::default());
+        let plugin_uids = project.hosted().map(|h| h.uid).collect();
         let saved_mixer = project.mixer.iter().map(|t| t.instance).collect();
         let bank = Arc::new(SampleBank::new());
+        let mut renderer = Renderer::new(project.clone(), bank.clone(), DEFAULT_SAMPLE_RATE);
+        // What the session plays is shared out among the app's threads, if it has any.
+        renderer.crew = loopcraft_audio::crew();
         let mut s = Session {
             command_guard: None,
-            renderer: Arc::new(Mutex::new(Renderer::new(project.clone(), bank.clone(), DEFAULT_SAMPLE_RATE))),
+            renderer: Arc::new(Mutex::new(renderer)),
             project,
+            plugin_uids,
             pattern_ids: Arc::default(),
             undo: Vec::new(),
             redo: Vec::new(),
@@ -463,6 +478,7 @@ impl Session {
             metronome: false,
             metronome_insert: None,
             monitor_insert: None,
+            monitor_rings: Vec::new(),
             saved_mixer,
             half_speed: false,
             loop_range: None,
@@ -539,14 +555,14 @@ impl Session {
         let (lead_in, count_bars, recording) = (self.lead_in(), self.record.precount_bars, self.live.armed);
         let start = if self.record.remember_start { self.live.start } else { 0.0 };
         let performing = (self.perform.on, f64::from(self.perform.home));
-        let (monitor, click) = self.follow_input_routes();
-        let monitor = self.monitor_input.then_some(monitor as usize);
+        let (_, click) = self.follow_input_routes();
+        let mut live = Some(self.live_sources());
         let metronome_track = match click {
             -1 => Some(0),
             0 => None,
             insert => usize::try_from(insert).ok(),
         };
-        let click_sound = prefs::with(|p| p.metronome_sound);
+        let (click_sound, spread) = prefs::with(|p| (p.metronome_sound, loopcraft_audio::Spread { generators: p.threaded_generators, mixer: p.threaded_mixer }));
         // The tracks were renumbered: the peaks the meters gathered by place go with the project
         // they were heard in, or the next frame shows them on other tracks.
         let renumbered = std::mem::replace(&mut self.metered, self.mixer_edits) != self.mixer_edits;
@@ -560,9 +576,9 @@ impl Session {
             let (loop_range, mut staged) = (self.looped(pos), Some(basis.stage(project.clone())));
             let installed = self.with_renderer(|r| {
                 let staged = staged.take_if(|staged| r.current(staged))?;
-                (r.metronome, r.click_sound, r.metronome_track) = (metronome, click_sound, metronome_track);
+                (r.metronome, r.click_sound, r.metronome_track, r.spread) = (metronome, click_sound, metronome_track, spread);
                 r.set_half_speed(half_speed);
-                r.set_monitor(monitor);
+                let unheard = live.take().map(|live| r.set_live_inputs(live));
                 if recording != r.recording {
                     r.recording_end = (!recording && r.playing).then(|| r.pos_ticks());
                 }
@@ -578,7 +594,7 @@ impl Session {
                 if renumbered {
                     r.forget_peaks();
                 }
-                Some((r.stretched(), r.impulses(), (r.hosts(), r.sample_rate()), (r.install(staged), r.set_bank(bank.clone()))))
+                Some((r.stretched(), r.impulses(), (r.hosts(), r.sample_rate()), (r.install(staged), r.set_bank(bank.clone()), unheard)))
             });
             if let Some(installed) = installed {
                 break installed;
@@ -736,8 +752,12 @@ impl Session {
     }
 
     pub(crate) fn step_history(&mut self, back: bool) -> bool {
+        let Some(mut next) = (if back { &self.undo } else { &self.redo }).last().map(|step| step.0.clone()) else { return false };
+        hosting::keep_lost(self, &next);
+        hosting::carry_states(&self.project, &mut next);
         let (from, to) = if back { (&mut self.undo, &mut self.redo) } else { (&mut self.redo, &mut self.undo) };
-        let Some((p, label, moves_tracks, ids)) = from.pop() else { return false };
+        let Some((_, label, moves_tracks, ids)) = from.pop() else { return false };
+        let p = next;
         // The focus is an index: it follows its channel to where the step leaves it.
         let focus = self.project.channels.get(self.channel).map(|c| c.id);
         self.channel = p.channels.iter().position(|c| Some(c.id) == focus).unwrap_or(self.channel);
@@ -745,7 +765,7 @@ impl Session {
         // where: a take must not land on a track that was not armed. Stepping over it puts tracks
         // elsewhere again, which a command that undoes or redoes it is told by the count.
         if moves_tracks {
-            self.view.arrange.armed = None;
+            (self.view.arrange.armed, self.view.arrange.takes) = (None, None);
             self.track_edits = self.track_edits.wrapping_add(1);
         }
         self.controllers.retain_waiting(|target| routing::same_target(&self.project, &p, target));
@@ -769,6 +789,13 @@ impl Session {
     pub(crate) fn replace_project(&mut self, mut project: Project, path: Option<String>) -> Vec<String> {
         // Whatever the project came from, it is held to what the commands keep true of it.
         let mut warnings = project.sanitise();
+        recording::settle_inputs(&mut project);
+        let armed = project.armed.take().filter(|track| project.tracks.get(*track).is_some_and(|track| !track.locked));
+        // A song that has something in its playlist opens ready to play it: the pattern alone may well
+        // be empty, and a recorded take is only in the playlist.
+        let song = project.clips.iter().any(|clip| !clip.hidden());
+        project.renew_uids(&self.plugin_uids);
+        self.plugin_uids.extend(project.hosted().map(|h| h.uid));
         autoedit::restore_placement_modes(&mut project);
         self.perform = perform::State::default();
         self.live.start = 0.0;
@@ -781,7 +808,7 @@ impl Session {
         self.metronome_insert = None;
         self.monitor_insert = None;
         self.project = Arc::new(project);
-        prune(&mut self.project);
+        prune(&mut self.project, &self.plugin_uids);
         self.saved_mixer = self.project.mixer.iter().map(|t| t.instance).collect();
         self.pattern_ids = Arc::default();
         self.view.composer.render = None;
@@ -792,11 +819,12 @@ impl Session {
         // The work it replaces was saved or discarded: its recovery copy goes with it.
         self.clear_autosave();
         self.controllers.forget();
-        (self.pattern, self.channel, self.insert, self.song_mode, self.loop_range) = (0, 0, 0, false, None);
+        (self.pattern, self.channel, self.insert, self.song_mode, self.loop_range) = (0, 0, 0, song, None);
         self.together.clear();
         self.mixer_edits = self.mixer_edits.wrapping_add(1);
         // The tool in hand is the user's, not the project's.
         self.view.arrange = self.view.arrange.kept();
+        self.view.arrange.armed = armed;
         self.view.rack = steps::State::default();
         self.live.retain_channels(&[]);
         midiio::forget_places(self);
@@ -831,7 +859,10 @@ impl Session {
 
     fn run(&mut self, id: &str, params: &Value) -> Result<Value> {
         let cmd = COMMANDS.iter().find(|c| c.id == id).ok_or_else(|| Error::UnknownCommand(id.to_string()))?;
-        let (before, selected, armed) = (self.project.clone(), (self.pattern, self.channel, self.insert), self.view.arrange.armed);
+        if hosting::COPIES.contains(&id) {
+            hosting::store_states(self);
+        }
+        let (mut before, selected, armed) = (self.project.clone(), (self.pattern, self.channel, self.insert), self.view.arrange.armed);
         patterns::identify_appended(self);
         let pattern_ids = self.pattern_ids.clone();
         let track_edits = self.track_edits;
@@ -857,7 +888,10 @@ impl Session {
         // A parameter moved while automation is recorded writes its curve too: the whole pass is one step.
         let pass = autoedit::follow(self, id, params, &before);
         if !Arc::ptr_eq(&before, &self.project) {
-            prune(&mut self.project);
+            prune(&mut self.project, &self.plugin_uids);
+            self.plugin_uids.extend(self.project.hosted().map(|h| h.uid));
+            // An undo of it brings a plugin it took away back as it was.
+            hosting::keep_states(self, &mut before, &self.project);
             midiio::follow_channel(self);
             self.renumbered(&before, id);
             // Before the check below, which takes an edit that left the project as it was for none.

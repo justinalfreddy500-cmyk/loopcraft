@@ -11,7 +11,8 @@
 //! state, say) sits out that block.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, TryLockError};
 
 use loopcraft_project::{Format, Hosted as Entry, Project};
 
@@ -124,6 +125,17 @@ pub trait Plugin: Send {
     fn latency(&self) -> usize {
         0
     }
+    /// The same, kept up to date as the plugin changes its mind while it is loaded (a longer look
+    /// ahead, another quality), for whoever does not hold the copy; `None` for one that never does.
+    fn late(&self) -> Option<Arc<AtomicU32>> {
+        None
+    }
+    /// What tells it that it is played into a file and not to be heard, so that one that works
+    /// better or waits for its samples then does. Run as [`Plugin::key_switch`] is, before the
+    /// first block; it may change how late the plugin is.
+    fn for_file(&self) -> Option<Box<dyn FnOnce() + Send>> {
+        None
+    }
     /// Its state as the plugin saves it, to be kept with the project; `None` when it would not give one.
     fn save(&mut self) -> Option<Vec<u8>> {
         None
@@ -138,6 +150,19 @@ pub trait Plugin: Send {
     fn handle(&self) -> u64 {
         0
     }
+    /// Whether it has an input of its own for a sidechain, beside the sound it works on.
+    fn takes_key(&self) -> bool {
+        false
+    }
+    /// What switches its sidechain input on or off, for a plugin that has to be told (many work
+    /// differently while it is on, whatever comes in). Run without the copy's lock, and never on
+    /// the audio thread, as [`Plugin::saver`]; the copy may sit out the blocks it takes.
+    fn key_switch(&self) -> Option<KeySwitch> {
+        None
+    }
+    /// The sidechain of the next [`Plugin::process`], as long as its block; without this call the
+    /// block's sidechain is silence. On the audio thread.
+    fn key(&mut self, _l: &[f32], _r: &[f32]) {}
     /// Its parameters, as it described them when it was set up; those it hides are left out.
     fn params(&self) -> Vec<Param> {
         Vec::new()
@@ -211,6 +236,9 @@ impl Sent {
 
 /// Reads a copy's state off its lock ([`Plugin::saver`]).
 pub type Saver = Box<dyn FnOnce() -> Option<Vec<u8>> + Send>;
+
+/// Switches a copy's sidechain input on or off ([`Plugin::key_switch`]).
+pub type KeySwitch = Box<dyn FnOnce(bool) + Send>;
 
 /// What loads installed plugins: the host's.
 pub trait Loader: Send + Sync {
@@ -302,9 +330,28 @@ pub struct Hosts {
     rate: f32,
     /// The frames each loaded copy delays what passes through it, as it said when it was loaded.
     delays: Vec<(u64, usize)>,
+    /// The same as each copy says it now ([`Plugin::late`]): once it is no longer what `delays`
+    /// has, these are not what the project plays any more ([`Hosts::fits`]).
+    late: HashMap<u64, Arc<AtomicU32>>,
     /// The parameters each loaded copy said it has when it was loaded ([`Plugin::params`]), read
     /// without its lock.
     params: HashMap<u64, Arc<[Param]>>,
+    /// The loaded copies that have a sidechain input, and whether it is switched on: one answer for
+    /// a copy, whichever [`Hosts`] ask it, for one made and never played may have switched it.
+    keys: HashMap<u64, Arc<AtomicBool>>,
+}
+
+/// The frames a copy says it is late by now, as far as it is believed.
+fn frames_of(late: &AtomicU32) -> usize {
+    (late.load(Ordering::Acquire) as usize).min(MAX_DELAY)
+}
+
+/// Each installed effect of `project`, by uid, and whether a sidechain send comes to its mixer track.
+fn keyed(project: &Project) -> impl Iterator<Item = (u64, bool)> {
+    project.mixer.iter().enumerate().flat_map(move |(at, insert)| {
+        let hosted = insert.effects.iter().filter_map(|slot| slot.plugin.hosted.as_deref());
+        hosted.map(move |entry| (entry.uid, at > 0 && project.mixer.iter().enumerate().any(|(from, m)| from != at && m.sends.iter().any(|s| s.sidechain && s.to == at))))
+    })
 }
 
 impl Hosts {
@@ -318,9 +365,16 @@ impl Hosts {
             let kept = old.live.get(&entry.uid).filter(|(was, _)| *was == identity);
             if let Some((_, shared)) = kept.filter(|_| old.rate == rate) {
                 hosts.live.insert(entry.uid, (identity, shared.clone()));
-                hosts.delays.push((entry.uid, old.delay(entry.uid)));
+                let late = old.late.get(&entry.uid);
+                hosts.delays.push((entry.uid, late.map_or_else(|| old.delay(entry.uid), |late| frames_of(late))));
+                if let Some(late) = late {
+                    hosts.late.insert(entry.uid, late.clone());
+                }
                 if let Some(params) = old.params.get(&entry.uid) {
                     hosts.params.insert(entry.uid, params.clone());
+                }
+                if let Some(on) = old.keys.get(&entry.uid) {
+                    hosts.keys.insert(entry.uid, on.clone());
                 }
                 continue;
             }
@@ -339,24 +393,70 @@ impl Hosts {
             let loaded = LOADER.get().ok_or_else(|| "this build of LoopCraft does not load installed plugins".to_string());
             match loaded.and_then(|loader| loader.load(entry, &state, rate, MAX_BLOCK)) {
                 Ok(plugin) => {
-                    hosts.delays.push((entry.uid, plugin.latency().min(MAX_DELAY)));
+                    let late = plugin.late();
+                    hosts.delays.push((entry.uid, late.as_ref().map_or_else(|| plugin.latency().min(MAX_DELAY), |late| frames_of(late))));
+                    if let Some(late) = late {
+                        hosts.late.insert(entry.uid, late);
+                    }
                     hosts.params.insert(entry.uid, plugin.params().into());
+                    if plugin.takes_key() {
+                        hosts.keys.insert(entry.uid, Arc::default());
+                    }
                     hosts.live.insert(entry.uid, (identity, Arc::new(Mutex::new(plugin)))).map(drop)
                 }
                 Err(reason) => hosts.failed.insert(entry.uid, (identity, reason)).map(drop),
             };
         }
+        for (uid, on) in keyed(project) {
+            if hosts.keys.get(&uid).is_none_or(|was| was.swap(on, Ordering::AcqRel) == on) {
+                continue;
+            }
+            // Asked with the copy's lock let go of again: it waits for the main thread.
+            let switch = hosts.live.get(&uid).and_then(|(_, shared)| lock(shared).key_switch());
+            if let Some(switch) = switch {
+                switch(on);
+            }
+        }
         hosts
     }
 
-    /// Whether these are the copies `project` plays at `rate`: one for each of its hosted plugins
+    /// Fresh copies of what `project` plays, for a render into a file: each is told so
+    /// ([`Plugin::for_file`]).
+    pub fn build_for_file(project: &Project, rate: f32) -> Hosts {
+        let mut hosts = Hosts::build(project, rate, &Hosts::default());
+        for (_, shared) in hosts.live.values() {
+            // Asked with the copy's lock let go of again: it waits for the main thread.
+            let tell = lock(shared).for_file();
+            if let Some(tell) = tell {
+                tell();
+            }
+        }
+        for (uid, frames) in &mut hosts.delays {
+            if let Some(late) = hosts.late.get(uid) {
+                *frames = frames_of(late);
+            }
+        }
+        hosts
+    }
+
+    /// Whether these are the copies `project` plays at `rate`, as late as they were planned for: one for each of its hosted plugins
     /// (or the reason it did not load), and none for a plugin it no longer has.
     pub fn fits(&self, project: &Project, rate: f32) -> bool {
         let tried = |entry: &Entry| {
             let identity = Identity::of(entry);
             self.live.get(&entry.uid).map(|(was, _)| was).or_else(|| self.failed.get(&entry.uid).map(|(was, _)| was)) == Some(&identity)
         };
-        self.rate == rate && project.hosted().all(tried) && project.hosted().count() == self.live.len() + self.failed.len()
+        let switched = |(uid, on): (u64, bool)| self.keys.get(&uid).is_none_or(|is| is.load(Ordering::Acquire) == on);
+        self.rate == rate
+            && project.hosted().all(tried)
+            && project.hosted().count() == self.live.len() + self.failed.len()
+            && (self.keys.is_empty() || keyed(project).all(switched))
+            && self.late.iter().all(|(uid, late)| self.delay(*uid) == frames_of(late))
+    }
+
+    /// Whether the loaded copy of the hosted plugin `uid` has a sidechain input.
+    pub fn takes_key(&self, uid: u64) -> bool {
+        self.keys.contains_key(&uid)
     }
 
     /// The sample rate the copies were loaded at.
@@ -403,19 +503,48 @@ impl Hosts {
     /// Writes each loaded copy's state into the entry of `project` it plays, for the project to
     /// keep (before it is saved, or rendered offline by fresh copies). Answers how many changed.
     pub fn store(&self, project: &mut Project) -> usize {
+        self.store_of(project, |_| true)
+    }
+
+    /// [`Hosts::store`] for the plugins whose uid `which` picks. A copy is not held while it says
+    /// its state (where it can say it so: [`Plugin::saver`]), which may take as long as a take is
+    /// big: the render would leave it out of every block meanwhile.
+    pub fn store_of(&self, project: &mut Project, which: impl Fn(u64) -> bool) -> usize {
         let mut changed = 0;
-        for entry in project.hosted_mut() {
+        for entry in project.hosted_mut().filter(|entry| which(entry.uid)) {
             let Some((_, shared)) = self.live.get(&entry.uid) else { continue };
-            let Some(state) = lock(shared).save() else { continue };
+            let Some(state) = state_of(shared) else { continue };
             let before = std::mem::take(&mut entry.state);
-            if entry.set_state(&state) {
-                changed += usize::from(entry.state != before);
+            if entry.set_state(&state) && entry.state != before {
+                changed += 1;
             } else {
+                // The text it had, which the undo steps share.
                 entry.state = before;
             }
         }
         changed
     }
+}
+
+/// How often the render asks again for a copy that something else holds before it does without it
+/// for the block: first at once, then letting other threads on. Together well under a millisecond
+/// on a free processor, and longer than any hold that only asks a copy its name.
+const TRIES: (usize, usize) = (2000, 500);
+
+/// The copy `shared` for the render to play a block with; `None` when something else keeps it.
+/// A copy that is merely asked something as the block starts is waited out: without it, an
+/// effect's block would go past it as it came in, which is heard.
+pub(crate) fn play(shared: &Shared) -> Option<std::sync::MutexGuard<'_, Box<dyn Plugin>>> {
+    for n in 0..TRIES.0 + TRIES.1 {
+        match shared.try_lock() {
+            Ok(plugin) => return Some(plugin),
+            // It panicked as it played: it is left alone from then on.
+            Err(TryLockError::Poisoned(_)) => return None,
+            Err(TryLockError::WouldBlock) if n < TRIES.0 => std::hint::spin_loop(),
+            Err(TryLockError::WouldBlock) => std::thread::yield_now(),
+        }
+    }
+    None
 }
 
 fn lock(shared: &Shared) -> std::sync::MutexGuard<'_, Box<dyn Plugin>> {

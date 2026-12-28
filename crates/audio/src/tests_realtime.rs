@@ -280,3 +280,29 @@ fn a_callback_that_cannot_have_the_renderer_fades_instead_of_waiting_or_clicking
     Callback::default().fill(&renderer, &mut buf, || 0.0);
     assert!(renderer.is_poisoned() && buf.iter().any(|s| *s != 0.0));
 }
+
+#[test]
+fn a_callback_waits_out_a_hold_that_ends_in_time() {
+    let renderer = Arc::new(droning());
+    let mut callback = Callback::default();
+    let began = std::time::Instant::now();
+    let mut buf = vec![0.0; 2 * 4800];
+    // (Its first blocks tell it how long a block is, and how much of it rendering takes.)
+    (0..4).for_each(|_| callback.fill(&renderer, &mut buf, || began.elapsed().as_secs_f64()));
+    for hold in [1, 5, 15] {
+        let (theirs, (say, held)) = (renderer.clone(), std::sync::mpsc::channel());
+        // The interface reads the renderer and is put off the processor as it does.
+        let holder = std::thread::spawn(move || {
+            let held = theirs.lock().unwrap();
+            say.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(hold));
+            drop(held);
+        });
+        held.recv().unwrap();
+        callback.fill(&renderer, &mut buf, || began.elapsed().as_secs_f64());
+        holder.join().unwrap();
+    }
+    callback.fill(&renderer, &mut buf, || began.elapsed().as_secs_f64());
+    let load = renderer.lock().unwrap().load;
+    assert_eq!((load.contended, load.overruns), (0, 0), "blocks of 100 ms, held for 15 ms at most");
+}

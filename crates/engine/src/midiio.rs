@@ -1684,7 +1684,7 @@ fn place(project: &mut Project, (parts, feeds): (Vec<Part>, &Feeds), file: &Sour
     project.markers.extend(marks.into_iter().take(MAX_MARKERS).map(|m| Marker { tick: later(m.tick), ..m }));
     project.markers.sort_by_key(|m| m.tick);
     // A change the file makes off the bar line counts from the next one.
-    project.settle_signatures();
+    project.settle_every_signature();
     made
 }
 

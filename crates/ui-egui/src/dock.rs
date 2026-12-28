@@ -32,9 +32,11 @@ const DOCK_SHARE: f32 = 0.25;
 const SIDE_WIDTH: f32 = 532.0;
 /// The least the rack-and-mixer column narrows to.
 const SIDE_LEAST: f32 = 260.0;
-/// A newly floated rack needs space for the channel controls and at least four steps, as in
-/// production. Its tools have a row of their own below the title bar.
-const RACK_WINDOW_LEAST: egui::Vec2 = vec2(352.0, 180.0);
+/// A newly floated rack needs space for the channel controls, at least four steps and the four
+/// channels a new project has. Its tools have a row of their own below the title bar.
+const RACK_WINDOW_LEAST: egui::Vec2 = vec2(352.0, 246.0);
+/// How far across the workspace the rack first floats: past the browser and the Playlist's track headers.
+const RACK_CLEAR_SHARE: f32 = 0.38;
 /// The least the playlist and piano roll keep beside the rack-and-mixer column.
 const LEFT_RESERVE: f32 = 320.0;
 /// Leave space for the mixer even when the rack needs to scroll.
@@ -771,7 +773,12 @@ fn float_rect(view: &mut loopcraft_engine::View, desk: &Desk, panel: Panel, room
     first_rect(panel).map(|first| {
         let size = first.size() * k;
         let size = if panel == Panel::Rack { size.max(RACK_WINDOW_LEAST).min(home.size()) } else { size };
-        fit_in_room(Rect::from_min_size(home.min + first.min.to_vec2() * k, size), home)
+        let mut at = home.min + first.min.to_vec2() * k;
+        if panel == Panel::Rack {
+            // The rack floats at every start: it stands clear of the Playlist's track headers, whose buttons arm and mute.
+            at.x = at.x.max(room.left() + room.width() * RACK_CLEAR_SHARE);
+        }
+        fit_in_room(Rect::from_min_size(at, size), home)
     })
 }
 

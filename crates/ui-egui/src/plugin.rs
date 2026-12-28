@@ -174,7 +174,21 @@ pub(crate) fn editor_body(app: &mut LoopcraftApp, ui: &mut Ui, target: PluginTar
     // with it or closes it.
     let Some((place, plugin)) = located(&project, target) else { return };
     let tag = format!("plugin.{place:?}");
-    if window_menu(app, ui, target, &tag) {
+    let replaced = match place {
+        // An instrument's window has its channel's own controls at the head, beside the arrow.
+        Place::Channel(index) => widgets::built_apart(|| Row::new().gap(Gap::Section).center_line())
+            .show(ui, |ui, _| {
+                let replaced = window_menu(app, ui, target, &tag);
+                if !replaced {
+                    crate::rack::window_head(app, ui, &project, index, &tag);
+                }
+                replaced
+            })
+            .inner
+            .unwrap_or(false),
+        Place::Effect(..) => window_menu(app, ui, target, &tag),
+    };
+    if replaced {
         return;
     }
     if let Some(hosted) = plugin.hosted.as_deref() {

@@ -7,14 +7,17 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use loopcraft_audio::ClickSound;
-use loopcraft_project::{PITCH_BEND, Project, Target};
+use std::sync::Arc;
+
+use loopcraft_audio::{ClickSound, LiveInput, MonitorRing, RING_FRAMES};
+use loopcraft_project::{InputMonitor, Insert, PITCH_BEND, Project, RecordPoint, Target, TrackInput};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::commands::{Command, cmd, flag, index, missing, no_history, text};
 use crate::controllers::{GlobalLink, Switches};
 use crate::recopts::RecordOptions;
+use crate::recording::input_track;
 use crate::scope::Scoped;
 use crate::{COMMANDS as ALL, Error, Result, Session, Theme, autosave, bounce, gridkeys, views, workspace};
 
@@ -26,13 +29,14 @@ pub const COMMANDS: &[Command] = &[
         "",
         "",
         "any of: theme (charcoal|dark|light), layout (tiled|windows), metronome, metronome_sound (beep|wood|cowbell|tick: the click of the metronome and the count-in), typing_keyboard, record_audio, precount, precount_bars (1–4), start_on_input, blend_notes, loop_record, record_steps, step_edit, \
-         auto_scroll, smooth_scroll, record_automation, punch, remember_start, output_device, input_device ('' = system default), \
+         auto_scroll, smooth_scroll, record_automation, punch, remember_start, output_device, input_device ('' = automatic: the connected interface's own ASIO driver, else the system default; 'System default'; or a name), \
          input_channel (the first input channel recorded, counted from 0), input_stereo (it and the next one, as a stereo pair), \
          mono_files (one channel is kept as a mono file), record_offset_ms (-500–500: takes are moved this much earlier on top of the reported latency), \
          record_bits (16|24|32: kept takes are written as 16- or 24-bit integer or 32-bit float WAV files), \
          monitor_track (the mixer track Options > Monitor input plays through; 0 = master), \
          metronome_track (0 = direct output, -1 = master, positive = mixer insert), \
-         buffer_size (frames, 0 = device default), sample_rate (Hz, 0 = device default), ui_scale (0.5–2.5; null = the system's text scale), autosave_secs (5–3600), default_tempo (10–522), \
+         buffer_size (frames, 0 = device default), sample_rate (Hz, 0 = device default), \
+         threaded_generators, threaded_mixer (instruments, and the effects of mixer tracks, are worked out on several processor cores at once; what is heard is the same), ui_scale (0.5–2.5; null = the system's text scale), autosave_secs (5–3600), default_tempo (10–522), \
          midi_inputs (names of the MIDI input ports to listen to), midi_velocity (see options.velocity), midi_output_port ('' = none), midi_rack_preview (1–16: the MIDI channel whose keys play the channel rack's rows in turn from C4 (48); 0 = none), midi_remote, midi_output, midi_sync, midi_clock_in, midi_timecode, timecode_fps (24|25|30), global_links (controller links of every project: see controller.link), shortcuts, script_shortcuts (see options.shortcut), hidden_toolbars (see view.toolbars), \n         backups_keep (0–100), backup_folder ('' = in the user data folder), favorite_plugins, hidden_plugins (plugin ids), plugin_folders (folders looked through for installed plugins), favorite_installed, hidden_installed (keys of installed plugins: see plugin.installed), \n         background (shade|solid|grid), background_tone (desk|panel|well|deep|accent|mint), groups, \n         recent_projects (paths, newest first: see file.recent), reopen_last (open the newest of them on start), \n         show_welcome (the welcome window on start, when no project opens), \n         always_piano_roll (a double-click on a pattern opens the piano roll even when the pattern is only steps), \n         piano_roll_at_click (a double-click on a pattern clip opens the piano roll at the pattern's bar under the pointer, else at its first bar), \n         position_in_time (the toolbar's song position shows minutes:seconds:centiseconds, else bar:step:tick), \n         high_contrast, reduce_motion (Settings > General: stronger lettering and outlines; no fades, easing or smooth scrolling; null = as the system's own setting says)",
         set,
     ),
@@ -102,6 +106,9 @@ pub const COMMANDS: &[Command] = &[
 /// Render to audio file gains Shift+Alt+R.
 pub const PREFS_VERSION: u32 = 7;
 
+/// The `output_device` and `input_device` that follow the system's own default device.
+pub const SYSTEM_DEVICE: &str = "System default";
+
 /// A page of the settings window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -153,13 +160,18 @@ pub struct Prefs {
     /// The recording switches of the Options menu.
     #[serde(flatten)]
     pub record: RecordOptions,
-    /// Device names as the system reports them; empty is the system default.
+    /// Device names as the system reports them; empty is the one that suits best (a
+    /// connected interface's own driver), [`SYSTEM_DEVICE`] the system default.
     pub output_device: String,
     pub input_device: String,
     /// Requested output buffer in frames; 0 leaves it to the device.
     pub buffer_size: u32,
     /// Requested output rate in Hz; 0 leaves it to the device.
     pub sample_rate: u32,
+    /// Whether the instruments of the rack, and the effects of the mixer tracks, are
+    /// worked out on several processor cores at once ([`loopcraft_audio::Spread`]).
+    pub threaded_generators: bool,
+    pub threaded_mixer: bool,
     /// The first channel of the input device that is recorded (from 0), and whether the next one
     /// is recorded with it as a stereo pair.
     pub input_channel: u32,
@@ -174,6 +186,7 @@ pub struct Prefs {
     pub record_bits: u32,
     /// The mixer track the monitored input plays through; 0 is the master.
     pub monitor_track: u32,
+
     /// Click destination: 0 keeps direct output, -1 selects the master, positive values select an insert.
     pub metronome_track: i32,
     /// The size of everything on screen; `None` follows the system's text scale.
@@ -245,12 +258,15 @@ impl Default for Prefs {
             input_device: String::new(),
             buffer_size: 0,
             sample_rate: 0,
+            threaded_generators: true,
+            threaded_mixer: true,
             input_channel: 0,
             input_stereo: true,
             mono_files: true,
             record_offset_ms: 0.0,
             record_bits: 24,
             monitor_track: 0,
+
             metronome_track: 0,
             ui_scale: None,
             autosave_secs: 15,
@@ -283,7 +299,7 @@ const MAX_PATH: usize = 1024;
 /// Longest device name kept.
 const MAX_NAME: usize = 256;
 /// The last input channel that can be chosen, and the furthest a take can be moved, in milliseconds.
-const MAX_INPUT_CHANNEL: u32 = 63;
+pub(crate) const MAX_INPUT_CHANNEL: u32 = 63;
 pub const MAX_OFFSET_MS: f64 = 500.0;
 /// The depths a kept take can be written in ([`Prefs::record_bits`]): 32 is float.
 pub const RECORD_BITS: [u32; 3] = [16, 24, 32];
@@ -1171,6 +1187,57 @@ impl Session {
         (self.mixer_slot(monitor, self.monitor_insert), self.mixer_slot(click, self.metronome_insert))
     }
 
+    /// The live inputs that are heard: each mixer track one goes into, and which. A track says when
+    /// for itself ([`InputMonitor`]); one recorded from inside the mixer ([`RecordPoint`]) has its input
+    /// pass through it always, as in FL Studio. Options > Monitor input adds the preferences' input, through
+    /// the track they name, or the armed track's when they name none.
+    pub fn live_inputs(&self) -> Vec<(usize, TrackInput)> {
+        let (picked, saved) = with(|p| (TrackInput { channel: p.input_channel, stereo: p.input_stereo }, p.monitor_track as i32));
+        let armed = self.view.arrange.armed.filter(|_| self.record_audio);
+        let armed = armed.and_then(|t| self.project.tracks.get(t)).and_then(|track| track.insert).filter(|at| *at != 0);
+        let heard = |(at, insert): (usize, &Insert)| {
+            let recording = armed == Some(at);
+            let inside = insert.record.is_some_and(|point| point != RecordPoint::External);
+            if !inside && (insert.monitor == InputMonitor::Off || (insert.monitor == InputMonitor::Armed && !recording)) {
+                return None;
+            }
+            // With none picked there is none, as in FL Studio.
+            Some((at, input_track(&self.project, self.view.arrange.armed, at).and_then(|t| self.project.tracks.get(t)?.input)?))
+        };
+        let mut live: Vec<(usize, TrackInput)> = self.project.mixer.iter().enumerate().skip(1).filter_map(heard).collect();
+        if self.monitor_input {
+            let named = usize::try_from(self.mixer_slot(saved, self.monitor_insert)).unwrap_or(0);
+            let at = if named == 0 { armed.unwrap_or(0) } else { named };
+            if !live.iter().any(|(track, _)| *track == at) {
+                live.push((at, picked));
+            }
+        }
+        live
+    }
+
+    /// The ring input `input` is handed over in: always the same one, so that no input is ever
+    /// heard where another was.
+    pub fn monitor_ring(&mut self, input: TrackInput) -> Arc<MonitorRing> {
+        if let Some((_, ring)) = self.monitor_rings.iter().find(|(of, _)| *of == input) {
+            return ring.clone();
+        }
+        let ring = Arc::new(MonitorRing::new(RING_FRAMES));
+        self.monitor_rings.push((input, ring.clone()));
+        ring
+    }
+
+    /// [`Session::live_inputs`] as the renderer takes them: each input once, with all its tracks.
+    pub(crate) fn live_sources(&mut self) -> Vec<LiveInput> {
+        let mut sources: Vec<(TrackInput, Vec<usize>)> = Vec::new();
+        for (at, input) in self.live_inputs() {
+            match sources.iter_mut().find(|(of, _)| *of == input) {
+                Some((_, tracks)) => tracks.push(at),
+                None => sources.push((input, vec![at])),
+            }
+        }
+        sources.into_iter().map(|(input, tracks)| LiveInput::new(self.monitor_ring(input), tracks)).collect()
+    }
+
     /// The preferences as they stand: the saved ones, with this session's theme and options.
     pub fn prefs(&self) -> Prefs {
         let saved = stored();
@@ -1862,7 +1929,7 @@ pub(crate) mod tests {
         let mut wanted = json!({
             "theme": "light", "layout": "windows", "metronome": true, "typing_keyboard": false, "record_audio": true, "output_device": "Speakers", "input_device": "Mic",
             "precount": true, "start_on_input": true, "blend_notes": false, "loop_record": false, "step_edit": true, "auto_scroll": false, "record_automation": true,
-            "buffer_size": 256, "sample_rate": 44100, "ui_scale": 1.25, "autosave_secs": 60, "default_tempo": 96.0,
+            "buffer_size": 256, "sample_rate": 44100, "threaded_generators": false, "ui_scale": 1.25, "autosave_secs": 60, "default_tempo": 96.0,
             "midi_inputs": ["Keys", "Pads"], "midi_velocity": {"Keys": {"curve": "soft", "amount": 0.25}}, "shortcuts": {"file.save": "Ctrl+K"}, "script_shortcuts": {}, "hidden_toolbars": ["snap"],
             "backups_keep": 3, "backup_folder": "", "favorite_plugins": ["pluck"], "hidden_plugins": ["delay"],
             "background": "grid", "background_tone": "mint", "groups": true,
@@ -1881,7 +1948,7 @@ pub(crate) mod tests {
             recording,
             midi,
             installed,
-            json!({"always_piano_roll": true, "piano_roll_at_click": true, "position_in_time": true, "metronome_sound": "cowbell"}),
+            json!({"always_piano_roll": true, "piano_roll_at_click": true, "position_in_time": true, "metronome_sound": "cowbell", "threaded_mixer": true}),
         ] {
             wanted.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
         }

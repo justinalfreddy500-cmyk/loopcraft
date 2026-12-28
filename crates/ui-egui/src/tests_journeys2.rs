@@ -596,7 +596,8 @@ fn journey_13_audio_edited_in_the_arrangement() {
     // The sound again on the second track: Chop at transients… cuts it at its four hits.
     rig.send("ui.drag", json!({"from": file, "to": [left + 3.0, track(&rig, 1)]}));
     assert_eq!((count(&rig), clip(&rig, 3).track), (4, 1));
-    clip_menu(&mut rig, 3, "chop");
+    clip_menu(&mut rig, 3, "chopBy");
+    rig.click("playlist.menu.chop");
     rig.click("piano.dialog.go");
     let chopped: Vec<_> = rig.app().session.project.clips.iter().filter(|c| c.track == 1).map(|c| (c.start, c.len)).collect();
     let quarter = whole.len / 4;
@@ -607,7 +608,8 @@ fn journey_13_audio_edited_in_the_arrangement() {
     rig.send("ui.drag", json!({"from": file, "to": [left + 3.0, track(&rig, 2)]}));
     let fresh = count(&rig) - 1;
     assert_eq!(clip(&rig, fresh).track, 2);
-    clip_menu(&mut rig, fresh, "stripSilence");
+    clip_menu(&mut rig, fresh, "chopBy");
+    rig.click("playlist.menu.stripSilence");
     rig.click("piano.dialog.go");
     let kept: Vec<_> = rig.app().session.project.clips.iter().filter(|c| c.track == 2).map(|c| (c.start, c.len)).collect();
     assert!(kept.len() == 4 && kept.iter().all(|part| part.1 < quarter * 2 / 3), "{kept:?} {}", rig.app().status);
@@ -632,7 +634,8 @@ fn journey_13_audio_edited_in_the_arrangement() {
     // Consolidate to audio with a tail: the dialog's Tail two of its steps long, the render in the background, one longer clip in place of the hits.
     let hit = rig.app().session.project.clips.iter().position(|c| c.track == 2).unwrap();
     let was = clip(&rig, hit);
-    clip_menu(&mut rig, hit, "consolidate");
+    clip_menu(&mut rig, hit, "more");
+    rig.click("playlist.menu.consolidate");
 
     let tail = 2.0 * step_of("consolidate", "tail");
     type_into(&mut rig, "tail", tail);

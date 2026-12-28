@@ -203,32 +203,44 @@ impl Project {
     /// the metre before it (it keeps its tick when that still is one, else moves to the next), and of
     /// two at one tick the later stays. One at the start of the song stays: the arrangement opens in it.
     pub fn settle_signatures(&mut self) -> usize {
-        let is = |m: &Marker| m.kind == MarkerKind::Signature;
-        if !self.markers.iter().any(is) {
-            return 0;
-        }
-        self.markers.sort_by_key(|m| m.tick);
-        let (mut last, mut fixed) = (self.bars().base, 0);
-        for marker in self.markers.iter_mut().filter(|m| is(m)) {
-            let at = Some(last.ceil(marker.tick)).filter(|at| *at <= MAX_TICK).unwrap_or_else(|| last.floor(marker.tick.min(MAX_TICK)));
-            last = last.then(at, marker);
-            let settled = (at, last.beats, last.unit);
-            fixed += usize::from(settled != (marker.tick, marker.numerator, marker.denominator));
-            (marker.tick, marker.numerator, marker.denominator) = settled;
-        }
-        self.markers.sort_by_key(|m| m.tick);
-        // Of the signature markers at one tick the last is in force.
-        let ticks: Vec<Tick> = self.markers.iter().filter(|m| is(m)).map(|m| m.tick).collect();
-        let (mut nth, before) = (0, self.markers.len());
-        self.markers.retain(|m| {
-            if !is(m) {
-                return true;
-            }
-            nth += 1;
-            ticks.get(nth) != Some(&m.tick)
-        });
-        fixed + before - self.markers.len()
+        let base = self.bars_for(&[]).base;
+        settle(base, &mut self.markers)
     }
+
+    /// [`Project::settle_signatures`] for every arrangement, after an edit to the base signature:
+    /// the ones not shown count their bars from it too.
+    pub fn settle_every_signature(&mut self) -> usize {
+        let base = self.bars_for(&[]).base;
+        std::iter::once(&mut self.markers).chain(self.arrangements.iter_mut().map(|a| &mut a.markers)).map(|markers| settle(base, markers)).sum()
+    }
+}
+
+fn settle(base: Section, markers: &mut Vec<Marker>) -> usize {
+    let is = |m: &Marker| m.kind == MarkerKind::Signature;
+    if !markers.iter().any(is) {
+        return 0;
+    }
+    markers.sort_by_key(|m| m.tick);
+    let (mut last, mut fixed) = (base, 0);
+    for marker in markers.iter_mut().filter(|m| is(m)) {
+        let at = Some(last.ceil(marker.tick)).filter(|at| *at <= MAX_TICK).unwrap_or_else(|| last.floor(marker.tick.min(MAX_TICK)));
+        last = last.then(at, marker);
+        let settled = (at, last.beats, last.unit);
+        fixed += usize::from(settled != (marker.tick, marker.numerator, marker.denominator));
+        (marker.tick, marker.numerator, marker.denominator) = settled;
+    }
+    markers.sort_by_key(|m| m.tick);
+    // Of the signature markers at one tick the last is in force.
+    let ticks: Vec<Tick> = markers.iter().filter(|m| is(m)).map(|m| m.tick).collect();
+    let (mut nth, before) = (0, markers.len());
+    markers.retain(|m| {
+        if !is(m) {
+            return true;
+        }
+        nth += 1;
+        ticks.get(nth) != Some(&m.tick)
+    });
+    fixed + before - markers.len()
 }
 
 #[cfg(test)]
@@ -262,6 +274,17 @@ mod tests {
         let plain = Project { beats_per_bar: 6, beat_unit: 8, ..Project::default() }.bars();
         assert_eq!((plain.sections().count(), plain.base.len, plain.base.beat, plain.locate(300), plain.changes.capacity()), (1, 288, 48, (1, 0, 12), 0));
         assert_eq!((plain.bar_tick(u32::MAX), plain.ceil(u32::MAX), plain.count(u32::MAX)), (u32::MAX, u32::MAX, plain.count(u32::MAX)), "nothing overflows");
+    }
+
+    #[test]
+    fn a_new_base_signature_settles_the_arrangements_not_shown_too() {
+        let mut p = song(&[(768, 3, 4)]);
+        p.arrangements.push(crate::Arrangement { name: "B".into(), markers: vec![Marker::signature(1152, 7, 8)], ..Default::default() });
+        assert_eq!(p.settle_every_signature(), 0);
+        p.beats_per_bar = 5;
+        assert_eq!(p.settle_every_signature(), 2);
+        assert_eq!((p.markers[0].tick, p.arrangements[1].markers[0].tick), (960, 1440));
+        assert!(p.sanitise().is_empty(), "nothing is left to repair on opening it");
     }
 
     #[test]

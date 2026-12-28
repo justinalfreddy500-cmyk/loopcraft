@@ -56,6 +56,7 @@ mod win32 {
 
     use std::collections::HashMap;
     use std::sync::{Mutex, PoisonError};
+    use std::time::{Duration, Instant};
 
     use loopcraft_audio::hosted::MenuEntry;
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -70,16 +71,19 @@ mod win32 {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         AdjustWindowRectEx, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetWindowLongPtrW, IDC_ARROW, LoadCursorW,
-        RegisterClassW, SW_HIDE, SW_SHOWNORMAL, SWP_NOMOVE, SWP_NOZORDER, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_CLOSE,
+        IsWindowVisible, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, SWP_NOMOVE, SWP_NOZORDER, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_CLOSE,
         AppendMenuW, CreatePopupMenu, DestroyMenu, GWLP_HWNDPARENT, GetClientRect, GetParent, GetWindowRect, HMENU, HTCAPTION, HTCLIENT, MF_CHECKED,
         MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN, TrackPopupMenu,
         WM_APP, WM_LBUTTONDOWN, WM_NCHITTEST, WM_PAINT, WS_BORDER, WS_CHILD, WS_CLIPCHILDREN, WS_POPUP, WS_VISIBLE,
         WNDCLASSW, WS_EX_TOOLWINDOW,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CallNextHookEx, GA_ROOT, GetAncestor, GetClassNameW, GetForegroundWindow, HHOOK, MSG,
-        PM_REMOVE, PostMessageW, SetWindowsHookExW, UnhookWindowsHookEx, WH_GETMESSAGE, WM_KEYDOWN, WM_NULL,
+        CallNextHookEx, DispatchMessageW, GA_ROOT, GetAncestor, GetClassNameW, GetForegroundWindow, HHOOK, MSG,
+        PM_REMOVE, PeekMessageW, PostMessageW, SetWindowsHookExW, UnhookWindowsHookEx, WH_GETMESSAGE, WM_KEYDOWN, WM_NULL, WM_TIMER,
     };
+
+    /// The most time the editors get of one frame of the interface, together.
+    const TURN: Duration = Duration::from_millis(8);
 
     /// The app's own window, which editor windows belong to.
     pub static OWNER: AtomicIsize = AtomicIsize::new(0);
@@ -224,6 +228,72 @@ mod win32 {
         MENU_OPEN.store(false, Ordering::Release);
         if chosen > 0 {
             pick(window, chosen as u32);
+        }
+    }
+
+    /// Gives the editors their turn to draw. Windows hands out timers and repaints only when nothing
+    /// else waits in the thread's queue, and an interface that draws without a pause (a song
+    /// playing, a meter moving) always leaves something there: an editor drawn by a timer or a
+    /// repaint of its own would stay blank. Bounded, so a busy editor cannot hold the interface.
+    pub fn serve() {
+        let windows: Vec<isize> = bars(|b| b.keys().copied().collect());
+        if windows.is_empty() {
+            return;
+        }
+        let started = Instant::now();
+        let turn = |of: HWND, message: u32, most: u32| {
+            for _ in 0..most {
+                if started.elapsed() > TURN {
+                    return;
+                }
+                // SAFETY: this thread's own queue, into a message of ours, handed on as the event loop does.
+                unsafe {
+                    let mut next: MSG = std::mem::zeroed();
+                    if PeekMessageW(&mut next, of, message, message, PM_REMOVE) == 0 {
+                        return;
+                    }
+                    DispatchMessageW(&next);
+                }
+            }
+        };
+        // Timers of any window: an editor may keep its own in a hidden one. Repaints only of ours
+        // and of what is in them; the app's window is drawn by its own loop.
+        turn(std::ptr::null_mut(), WM_TIMER, 32);
+        for window in windows {
+            turn(window as HWND, WM_PAINT, 8);
+        }
+    }
+
+    /// The editor windows put away while the app asks something, to bring back after it.
+    static AWAY: Mutex<Vec<isize>> = Mutex::new(Vec::new());
+
+    /// Puts the editor windows away, or brings back those it put away. They stand over the app's
+    /// window, so a question it asks (whether to save, on closing) would be hidden behind them.
+    pub fn put_away(away: bool) {
+        let mut kept = AWAY.lock().unwrap_or_else(PoisonError::into_inner);
+        if !away && kept.is_empty() {
+            return;
+        }
+        let open: Vec<isize> = bars(|b| b.keys().copied().collect());
+        if away {
+            for window in open {
+                // SAFETY: our own windows, on their thread.
+                unsafe {
+                    if IsWindowVisible(window as HWND) != 0 {
+                        ShowWindow(window as HWND, SW_HIDE);
+                        if !kept.contains(&window) {
+                            kept.push(window);
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        for window in std::mem::take(&mut *kept) {
+            if open.contains(&window) {
+                // SAFETY: as above; one taken down since is no longer among the open ones.
+                unsafe { ShowWindow(window as HWND, SW_SHOWNOACTIVATE) };
+            }
         }
     }
 
@@ -529,7 +599,7 @@ mod win32 {
 }
 
 #[cfg(windows)]
-pub use win32::{Window, claim_last, resize_handle, scale, set_bar, show_menu, take_picks};
+pub use win32::{Window, claim_last, put_away, resize_handle, scale, serve, set_bar, show_menu, take_picks};
 
 /// Names the app's window, which editor windows belong to (a Win32 `HWND`, an X11 window id;
 /// nothing elsewhere).

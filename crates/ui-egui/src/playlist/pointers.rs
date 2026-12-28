@@ -36,6 +36,7 @@ pub(super) fn apply(
     let row_of = |track: usize| rows.iter().find(|r| r.track.0 as usize == track);
     let clip_rect = |clip: &Clip| {
         row_of(clip.track)
+            .filter(|_| !clip.hidden())
             .map_or(Rect::NOTHING, |r| Rect::from_min_max(pos2(x_of(clip.start), r.rect.top()), pos2(x_of(clip.end()), r.rect.bottom())).intersect(r.visible))
     };
     // The curve has its own secondary action on a key or a bend.
@@ -200,7 +201,7 @@ pub(super) fn apply(
     // The sweep owns the primary press across rows. Only a release without a drag toggles
     // a clip. The menu arrow, Ctrl-cut and Shift selection still own their clicks.
     let (muting, mute_click, _) = app.playlist.muting.take(ui, &resp, app.gesture_escape);
-    let visible = |c: &Clip| if c.frozen_original() { Rect::NOTHING } else { clip_rect(c).intersect(grid) };
+    let visible = |c: &Clip| clip_rect(c).intersect(grid);
     for sweep in muting {
         handled = true;
         let now = &app.session.project;

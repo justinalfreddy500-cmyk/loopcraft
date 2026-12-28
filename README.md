@@ -221,6 +221,10 @@ window is covered step by step in the [user manual](docs/manual/README.md).
   compressors (multiband and sidechain), gate, limiter and maximizer, distortion, modulation, pitch and
   frequency shifters, stutter, vocoder, lo-fi, a stereo imager, plus a spectrum analyser, loudness
   meter and tuner.
+- **ASIO drivers (64-bit Windows).** The audio settings list the system's devices and every ASIO driver installed on the computer (your interface's own, FL Studio ASIO, ASIO4ALL...), for playback and recording. One ASIO driver runs at a time. Left on Automatic, the driver of the connected interface is used, and an interface heard through its ASIO driver is also played through it.
+- **Recording.** Takes are recorded through the mixer track and its effects, each lap of a loop is kept as a take, and a take that cannot begin stops the song and says why.
+- **Mixer, playlist and channel settings.** More buttons on the mixer strips, an output row, sidechain inputs, a fuller audio clip menu, and shape and effect controls for a sample.
+- **Several cores.** Channels and mixer tracks are processed on more than one core.
 - **Plugin menu.** A click on an empty mixer slot (or the rack's add button) lists your favorite plugins by what they do (reverb, delay, compressors, equalizers...). Search or "Buscar más plugins…" shows every plugin, each with a star to make it a favorite. Picking an installed plugin opens its editor. The arrow in a plugin window's corner lists Replace, Delete, presets, favorite, spare state and Detached.
 - **Your own plugins.** No plugins of other makers come with LoopCraft: install your own, and it reads them. CLAP,
   VST3 and (on Windows) VST2 instruments and effects installed on your computer are listed in the plugin

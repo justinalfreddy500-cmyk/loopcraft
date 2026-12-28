@@ -86,6 +86,30 @@ impl Session {
         }
     }
 
+    /// The project as its file holds it: with the track that is armed, so that an input picked for a
+    /// track is live again, through its effects, when the project is opened.
+    pub(crate) fn filed(&self) -> Project {
+        Project { armed: self.view.arrange.armed, ..(*self.project).clone() }
+    }
+
+    /// An installed plugin was edited in its own editor: the project has unsaved work, though no
+    /// command changed it, and the recovery copy does not hold it.
+    pub fn plugin_edited(&mut self) {
+        self.dirty = true;
+        if self.autosaved == Some(self.revision) {
+            self.autosaved = Some(self.revision.wrapping_sub(1));
+        }
+    }
+
+    /// An installed plugin says it is late by more or less than it was: the mixer's delays are
+    /// planned again with that, on the worker, so that it stays in time with the other tracks.
+    pub fn plugins_late(&mut self) {
+        let (project, bank, fits) = self.with_renderer(|r| (r.project(), r.bank(), r.hosts().fits(&r.project(), r.sample_rate())));
+        if !fits {
+            crate::stretch::restretch(&self.restretch, &self.renderer, project, bank);
+        }
+    }
+
     /// Writes the recovery copy if the project has unsaved changes it doesn't hold yet. Hosts
     /// call this every few seconds; it returns whether it wrote.
     pub fn autosave(&mut self) -> Result<bool> {
@@ -98,7 +122,7 @@ impl Session {
             std::fs::create_dir_all(dir).map_err(io)?;
         }
         crate::hosting::store_states(self);
-        let json = serde_json::to_vec(&*self.project).map_err(|e| Error::Io(e.to_string()))?;
+        let json = serde_json::to_vec(&self.filed()).map_err(|e| Error::Io(e.to_string()))?;
         craft_atomic::atomic_write(&path, &json).map_err(io)?;
         self.autosaved = Some(self.revision);
         // A named project also keeps each changed copy among its backups, stamped with the time it
@@ -132,6 +156,8 @@ mod tests {
         s.execute("transport.tempo", &json!({"bpm": 99})).unwrap();
         assert!(s.autosave().unwrap());
         assert!(!s.autosave().unwrap(), "unchanged since the last copy");
+        s.plugin_edited();
+        assert!(s.dirty && s.autosave().unwrap() && !s.autosave().unwrap(), "an edit no command made is kept too");
         s.execute("channel.step", &json!({"step": 3})).unwrap();
         assert!(s.autosave().unwrap());
 

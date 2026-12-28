@@ -13,8 +13,10 @@ use std::sync::Arc;
 
 use loopcraft_audio::MonitorRing;
 use loopcraft_dsp::AudioBuffer;
+use loopcraft_engine::capture::Capture;
 use loopcraft_engine::prefs;
-use loopcraft_engine::recording::Take;
+use loopcraft_engine::recording::{Take, recorded_inside};
+use loopcraft_project::TrackInput;
 use serde_json::{Value, json};
 
 use crate::LoopcraftApp;
@@ -40,13 +42,20 @@ pub struct InputInfo {
     pub latency: Latency,
 }
 
-/// What a host is asked to monitor: input channel `channel` (and the next one, as a stereo
-/// pair) goes into `ring` frame by frame, as long as the input runs at the output's `rate`.
+/// What a host is asked to monitor, as long as the input runs at the output's `rate`: any number
+/// of its inputs at once, and the one whose level it tells (its first channel, and whether the
+/// next one goes with it), heard or not.
 pub struct Monitored {
+    pub inputs: Vec<MonitoredInput>,
+    pub level: (usize, bool),
+    pub rate: u32,
+}
+
+/// Input channel `channel` (and the next one, as a stereo pair) goes into `ring` frame by frame.
+pub struct MonitoredInput {
     pub ring: Arc<MonitorRing>,
     pub channel: usize,
     pub stereo: bool,
-    pub rate: u32,
 }
 
 /// At this level the input has clipped: what a converter gives for anything louder is full scale.
@@ -62,15 +71,17 @@ pub(crate) struct State {
     /// The take in progress as it is heard, one (song tick, loudest sample) a frame: the playlist
     /// draws its waveform from it while it records.
     pub live: Vec<(f32, f32)>,
+    /// The take in progress when it is captured inside the mixer and not from the input.
+    pub inside: Option<Capture>,
     /// The input has clipped since the light was last put out.
     pub clipped: bool,
     /// What the host says of the input, asked when the settings change and after a take.
     pub input: Option<InputInfo>,
     /// What the host was last asked to monitor, and what that was decided from: the switch, the
     /// preferences' revision, whether the settings window shows and the times the output opened
-    /// (it may have come back at another rate).
+    /// (it may have come back at another rate), and the inputs that are heard (`None`: it is closed).
     pub(crate) monitoring: Option<Value>,
-    pub seen: Option<(bool, u64, bool, u64)>,
+    pub seen: Option<(bool, u64, bool, u64, Option<Vec<TrackInput>>)>,
     /// The take in progress: when it began, and the loop the song was in.
     pub started: f64,
     /// How long it may be (seconds), as its file was told when it began: an output that comes back
@@ -113,20 +124,25 @@ pub(crate) fn reported(app: &LoopcraftApp) -> f64 {
 impl LoopcraftApp {
     /// How the take that capture began at `pos` (ticks) is kept: where its clip starts, and
     /// what is cut from it. A playhead between two ticks is made up for in frames, so the clip
-    /// starts on the next tick with the sound that belongs there.
-    pub(crate) fn take_plan(&mut self, pos: f64, rate: u32, waited: bool) -> (u32, Take) {
+    /// starts on the next tick with the sound that belongs there. `inside`: it was captured inside
+    /// the mixer, that many seconds late by the way there, with a live input in it or not.
+    pub(crate) fn take_plan(&mut self, pos: f64, rate: u32, waited: bool, inside: Option<(f64, bool)>) -> (u32, Take) {
         self.rec.input = self.recorder.as_mut().and_then(|recorder| recorder.input());
         let prefs = self.session.record;
         let start = pos.ceil();
         let lead = self.session.secs_at(start) - self.session.secs_at(pos);
         // A take the first sound began is put where the song started, as it is.
-        let late = if waited { 0.0 } else { reported(self) + prefs::stored().record_offset_ms / 1000.0 + lead };
+        // The song's own sound never left the program: only the way through the mixer makes it late.
+        let (way, input) = inside.unwrap_or((0.0, true));
+        let devices = if input { reported(self) + prefs::stored().record_offset_ms / 1000.0 } else { 0.0 };
+        let late = if waited { 0.0 } else { way + devices + lead };
         let take = Take {
             compensation: (late * f64::from(rate)).round() as i64,
             punch: prefs.punch.then(|| self.session.view.arrange.time.or_else(|| self.session.looped(pos))).flatten(),
             lap: self.rec.lap.filter(|_| prefs.loop_record || !self.rec.whole),
             stack: prefs.loop_record,
             rate: self.session.with_renderer(|r| r.sample_rate()) as u32,
+            inside: inside.is_some(),
         };
         // Starting on (or rounding up to) the end of a lap: the song has wrapped, so the first
         // retained frame is at the next lap's start.
@@ -146,6 +162,7 @@ impl LoopcraftApp {
         }
         self.rec.level = self.recorder.as_mut().map_or(0.0, |recorder| recorder.level());
         self.rec.clipped |= self.rec.level >= CLIP;
+        let sounding = self.rec.inside.as_ref().map_or(self.rec.level, Capture::level);
         if self.take.is_none() {
             self.rec.live.clear();
         } else if self.transport.playing {
@@ -156,7 +173,7 @@ impl LoopcraftApp {
             }
             // The drawn level rises at once and falls softly, so the wave does not flicker.
             let held = self.rec.live.last().map_or(0.0, |&(_, level)| level * 0.82);
-            self.rec.live.push((tick, self.rec.level.max(held)));
+            self.rec.live.push((tick, sounding.max(held)));
         }
         if let Some(info) = self.recorder.as_mut().and_then(|recorder| recorder.poll_input()) {
             self.rec.input = info;
@@ -169,24 +186,46 @@ impl LoopcraftApp {
                 self.status = format!("The take reached {minutes} minutes, the longest LoopCraft records: it was kept, and recording stopped");
             }
         }
-        let key = (self.session.monitor_input, prefs::revision(), self.session.view.settings.is_some(), self.settings.outputs);
+        // The armed track's own input is the one recorded.
+        if self.take.is_none()
+            && let Some(own) = self.session.view.arrange.armed.and_then(|t| self.session.project.tracks.get(t)).and_then(|track| track.input)
+        {
+            let now = prefs::stored();
+            if (now.input_channel, now.input_stereo) != (own.channel, own.stereo) {
+                self.exec("options.set", json!({"input_channel": own.channel, "input_stereo": own.stereo}));
+            }
+        }
+        let mut heard: Vec<TrackInput> = self.session.live_inputs().into_iter().map(|(_, input)| input).collect();
+        heard.sort_unstable_by_key(|input| (input.channel, input.stereo));
+        heard.dedup();
+        // Open for the armed track's meter too, monitored or not.
+        let live = (!heard.is_empty() || self.armed_input().is_some()).then_some(heard);
+        let (switched, shown) = (self.session.monitor_input, self.session.view.settings.is_some());
+        let key = Some((switched, prefs::revision(), shown, self.settings.outputs, live.clone()));
         // The input is not reopened under a take.
-        if self.rec.seen == Some(key) || self.take.is_some() || self.rec.measuring.is_some() {
+        if self.rec.seen == key || self.take.is_some() || self.rec.measuring.is_some() {
             return;
         }
-        self.rec.seen = Some(key);
+        self.rec.seen = key;
         let Some(recorder) = self.recorder.as_mut() else { return };
-        let (saved, rate) = (prefs::stored(), self.session.with_renderer(|r| (r.sample_rate() as u32, r.monitor_ring())));
-        let wanted = key.0.then(|| json!([saved.input_device, saved.input_channel, saved.input_stereo, rate.0]));
+        let (saved, rate) = (prefs::stored(), self.session.with_renderer(|r| r.sample_rate() as u32));
+        // Opened again with the output: its driver may be the output's, and run at another rate since.
+        let outputs = self.settings.outputs;
+        let wanted = live.as_ref().map(|heard| json!([saved.input_device, outputs, saved.input_channel, saved.input_stereo, rate, heard]));
+        let hears = live.as_ref().is_some_and(|heard| !heard.is_empty());
         let mut failed = None;
         if wanted != self.rec.monitoring {
             if self.rec.monitoring.take().is_some() {
                 let _ = recorder.monitor(None);
             }
-            if wanted.is_some() {
-                rate.1.set_rate(rate.0);
-                let to = Monitored { ring: rate.1, channel: saved.input_channel as usize, stereo: saved.input_stereo, rate: rate.0 };
-                match recorder.monitor(Some(to)) {
+            if let Some(heard) = live {
+                let mut inputs = Vec::new();
+                for input in heard {
+                    let ring = self.session.monitor_ring(input);
+                    ring.set_rate(rate);
+                    inputs.push(MonitoredInput { ring, channel: input.channel as usize, stereo: input.stereo });
+                }
+                match recorder.monitor(Some(Monitored { inputs, level: (saved.input_channel as usize, saved.input_stereo), rate })) {
                     Ok(()) => self.rec.monitoring = wanted,
                     Err(e) => failed = Some(e),
                 }
@@ -195,13 +234,16 @@ impl LoopcraftApp {
         // Only query input capabilities when monitoring or the settings window needs them: on
         // Linux/ALSA querying default_input_config opens the capture PCM and must not touch the
         // audio server during initial startup.
-        if (key.0 || key.2)
+        if (switched || shown)
             && let Some(info) = recorder.start_input_probe()
         {
             self.rec.input = info;
         }
-        if let Some(e) = failed {
-            self.exec("options.monitorInput", json!({"on": false}));
+        // Not heard, it can do without: the take opens the input by itself, and says what is wrong.
+        if let Some(e) = failed.filter(|_| hears) {
+            if switched {
+                self.exec("options.monitorInput", json!({"on": false}));
+            }
             self.status = format!("Input monitoring: {e}");
         }
     }
@@ -211,6 +253,32 @@ impl LoopcraftApp {
         let file = self.session.take_file().map_err(|e| e.to_string())?;
         self.rec.longest = file.longest();
         self.recorder.as_mut().ok_or("this version of LoopCraft has no audio input")?.start(file)
+    }
+
+    /// The armed track is recorded inside the mixer and has no input: what it records is its own
+    /// sound, and no input is opened for it.
+    pub(crate) fn records_own_sound(&self) -> bool {
+        let project = &self.session.project;
+        self.session.view.arrange.armed.is_some_and(|t| project.tracks.get(t).is_some_and(|row| row.input.is_none()) && recorded_inside(project, t).is_some())
+    }
+
+    /// Starts the take: inside the mixer when the armed track is recorded from there, else from the
+    /// input. Answers where the playhead stood at its first frame, when that is known.
+    pub(crate) fn begin_take(&mut self, waiting: bool) -> Result<Option<f64>, String> {
+        let inside = self.session.view.arrange.armed.and_then(|track| recorded_inside(&self.session.project, track));
+        let Some((insert, point)) = inside else { return self.start_capture().map(|()| None) };
+        let input = !self.records_own_sound();
+        if input && self.rec.monitoring.is_none() {
+            // Tried again before the next take, as a driver may only have been busy.
+            self.rec.seen = None;
+            return Err("the track's input is not open at the output's sample rate, which recording it through the mixer needs".into());
+        }
+        let file = self.session.take_file().map_err(|e| e.to_string())?;
+        self.rec.longest = file.longest();
+        let capture = self.session.capture(insert, point, input, waiting, file).map_err(|e| e.to_string())?;
+        let start = capture.start;
+        self.rec.inside = Some(capture);
+        Ok(Some(start))
     }
 
     /// Settings ▸ Audio ▸ Measure round trip: starts a take and plays the sweep into it.
@@ -297,7 +365,7 @@ mod tests {
         file: Option<TakeFile>,
         level: f32,
         starts: usize,
-        /// What it was asked to monitor: channel, stereo and rate; and the ring it was handed.
+        /// What it was asked to monitor: the first input's channel, stereo and rate; and its ring.
         monitored: Vec<Option<(usize, bool, u32)>>,
         ring: Option<Arc<MonitorRing>>,
         /// The output came back by itself, and has not said so yet.
@@ -342,8 +410,9 @@ mod tests {
             if to.as_ref().is_some_and(|to| to.rate != RATE) {
                 return Err("the input runs at another rate than the output".into());
             }
-            deck.monitored.push(to.as_ref().map(|to| (to.channel, to.stereo, to.rate)));
-            deck.ring = to.map(|to| to.ring);
+            let first = to.as_ref().and_then(|to| to.inputs.first().map(|input| (input.channel, input.stereo, to.rate)));
+            deck.monitored.push(first);
+            deck.ring = to.and_then(|to| to.inputs.into_iter().next()).map(|input| input.ring);
             Ok(())
         }
     }
@@ -653,6 +722,7 @@ mod tests {
         rig.run("options.set", json!({"monitor_track": 3, "input_channel": 1, "input_stereo": false}));
         rig.frames(2);
         assert_eq!(input.0.borrow().monitored[1..], [None, Some((1, false, RATE))], "another channel: the input is asked again");
+        let ring = input.0.borrow().ring.clone().unwrap();
         (0..4096).for_each(|_| ring.push(0.25, 0.25));
         rig.app().session.with_renderer(|r| r.render(&mut out));
         assert!(out.iter().all(|s| (*s - 0.125).abs() < 1e-6), "{}", out[0]);

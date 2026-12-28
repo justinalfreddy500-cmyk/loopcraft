@@ -16,7 +16,7 @@ use super::*;
 /// One of everything: each instrument with notes, each effect, sends (one a sidechain, one back
 /// into its own source), layers in a circle, clips of each kind (some of nothing the project
 /// has), and automation of every kind of target under every curve shape and LFO.
-fn everything() -> (Project, Arc<SampleBank>) {
+pub(super) fn everything() -> (Project, Arc<SampleBank>) {
     let mut p = Project { tempo: 140.0, swing: 0.5, ..Project::default() };
     let mut bank = SampleBank::new();
     bank.insert("tone".into(), Arc::new(AudioBuffer { sample_rate: 8000, channels: vec![(0..2000).map(|i| (i as f32 * 0.2).sin()).collect()] }));

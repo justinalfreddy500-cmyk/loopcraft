@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use loopcraft_dsp::{AudioBuffer, Onset, SoundFont, db_to_gain, note_hz, pan_gains};
 use loopcraft_project::{
-    AutomationClip, Bars, Channel, Clip, ClipSource, Insert, MarkerKind, PPQ, PluginKind, Project, STEP, Section, Target, Tick, envelope_controller as ev,
+    AutomationClip, Bars, Channel, Clip, ClipSource, Insert, MarkerKind, PPQ, PluginKind, Project, RecordPoint, STEP, Section, Target, Tick, envelope_controller as ev,
 };
 
 use channel::{Event, MAX_EVENTS, Played, Tone};
@@ -18,6 +18,7 @@ mod additive;
 mod analyser;
 pub mod channel;
 mod cost;
+mod crew;
 mod fx;
 mod granular;
 pub mod hosted;
@@ -34,17 +35,20 @@ mod sculpt;
 mod slicer;
 mod stretch;
 mod strings;
+mod tap;
 mod timefx;
 mod vocoder;
 mod voice;
 mod wavetable;
 
+pub use crew::{Crew, Spread, crew, set_crew};
+use crew::{Player, Turn};
 use fx::FxChain;
 pub use hosted::Hosts;
 use hosted::Place;
 use hosted::{Note, Touch};
 pub use impulse::{IMPULSE_RATES, Impulses, impulse_rate_problem, unplayable_impulse};
-pub use monitor::{MonitorRing, RING_FRAMES};
+pub use monitor::{LiveInput, MonitorRing, RING_FRAMES};
 pub use offline::{FxRender, Offline};
 use pdc::{Hold, Pdc};
 pub use realtime::{Basis, Callback, Snapshot, Staged};
@@ -54,6 +58,7 @@ pub const SPECTRUM_BINS: usize = analyser::SIZE / 2;
 use realtime::{Live, Scratch};
 pub use slicer::{SLICE_KEYS, slices};
 pub use stretch::Stretched;
+pub use tap::RecordTap;
 use voice::{Spare, Voice};
 
 /// What the files named by [`loopcraft_project::Plugin::sample`] hold, by that path: decoded
@@ -666,8 +671,16 @@ pub struct Renderer {
     preview: Option<(Arc<AudioBuffer>, f64)>,
     /// How busy the audio thread is, as the host reports it (see [`Renderer::took`]).
     pub load: Load,
-    /// The live audio input on its way to a mixer track ([`monitor`]).
+    /// The threads that share a block with the one that renders it ([`crew`](Crew)): `None` for a render that
+    /// does all of it itself, as an offline one does.
+    pub crew: Option<Arc<dyn Crew>>,
+    /// What of a block is shared out among them, and whether blocks take long enough for it now.
+    pub spread: Spread,
+    spreading: bool,
+    /// The live audio inputs on their way to mixer tracks ([`monitor`]).
     monitor: monitor::Monitor,
+    /// Where a take is captured inside the mixer, while one is ([`tap`]).
+    tap: Option<RecordTap>,
     /// The playlist as it is performed ([`perform`]).
     perform: perform::Perform,
     /// The lane (from 1) whose clip the notes being started come from; 0 for the song's.
@@ -685,9 +698,6 @@ pub struct Renderer {
     unloaded: Option<Unloaded>,
     /// The notes of hosted instruments, from when they are started to when they end.
     pending: Vec<Pending>,
-    /// Block scratch of the hosted instruments: one channel's notes and its sound.
-    notes: Vec<Note>,
-    hosted_out: [Vec<f32>; 2],
     /// Each channel's pitch wheel as a speed, where the last block ended and where it is going
     /// (see [`Renderer::bend`]); a channel past the end is not bent.
     bends: Vec<[f32; 2]>,
@@ -808,8 +818,9 @@ pub struct Load {
     pub peak: f32,
     /// Frames in the last block.
     pub block: usize,
-    /// Blocks the callback could not render because something else held the renderer: each was
-    /// a short fade to silence instead ([`Callback`]).
+    /// Blocks that went without something they play because something else held it: the renderer
+    /// (each was a short fade to silence instead: [`Callback`]), or an installed plugin (an
+    /// instrument silent for the block, an effect the sound went past).
     pub contended: u32,
     /// Allocations on the render path: scratch that had to grow, an effect chain that was not
     /// staged, a note with no finished voice's memory to reuse. A warm renderer makes none.
@@ -835,6 +846,15 @@ struct LiveKey {
 
 impl Renderer {
     pub fn new(project: Arc<Project>, bank: Arc<SampleBank>, sample_rate: f32) -> Self {
+        Self::playing(project, bank, sample_rate, |project, rate| Hosts::build(project, rate, &Hosts::default()))
+    }
+
+    /// One that plays into a file: the installed plugins are told so ([`Hosts::build_for_file`]).
+    pub(crate) fn for_file(project: Arc<Project>, bank: Arc<SampleBank>, sample_rate: f32) -> Self {
+        Self::playing(project, bank, sample_rate, Hosts::build_for_file)
+    }
+
+    fn playing(project: Arc<Project>, bank: Arc<SampleBank>, sample_rate: f32, hosts: impl FnOnce(&Project, f32) -> Hosts) -> Self {
         // Build the wavetables here, on the caller's thread, rather than on the first note in the audio callback.
         let _ = wavetable::level(0, 0.0);
         let stretched = Arc::new(Stretched::build(&project, &bank, &Stretched::default()));
@@ -901,16 +921,18 @@ impl Renderer {
             lead: None,
             preview: None,
             load: Load::default(),
+            crew: None,
+            spread: Spread::default(),
+            spreading: false,
             monitor: monitor::Monitor::default(),
+            tap: None,
             perform: perform::Perform::default(),
             lane: 0,
             note_lane: 0,
             pitch: project.master_ratio(),
-            hosts: Arc::new(Hosts::build(&project, sample_rate, &Hosts::default())),
+            hosts: Arc::new(hosts(&project, sample_rate)),
             unloaded: None,
             pending: Vec::with_capacity(MAX_VOICES),
-            notes: Vec::with_capacity(MAX_VOICES),
-            hosted_out: [Vec::new(), Vec::new()],
             bends: Vec::new(),
             touches: Vec::with_capacity(MAX_TOUCHES),
             // As many as are kept of built-in instruments' notes ([`Renderer::keep_gate`]), and as
@@ -947,15 +969,25 @@ impl Renderer {
         self.sample_rate
     }
 
-    /// The ring a host's input callback pushes the live input into for monitoring (`monitor`).
+    /// The ring a host's input callback pushes the live input into for monitoring (`monitor`): the
+    /// first input's, or while there is none the one [`Self::set_monitor`] plays.
     pub fn monitor_ring(&self) -> Arc<MonitorRing> {
-        self.monitor.ring.clone()
+        self.monitor.ring()
     }
 
     /// Input monitoring: what the ring is handed is mixed into mixer track `track` (the master
     /// for one that is not there), ahead of its effects; `None` plays none of it.
     pub fn set_monitor(&mut self, track: Option<usize>) {
-        self.monitor.set(track);
+        let ring = self.monitor.spare.clone();
+        drop(self.set_live_inputs(track.map(|track| LiveInput::new(ring, vec![track])).into_iter().collect()));
+    }
+
+    /// As [`Self::set_monitor`], for any number of inputs, each into the tracks it names. An input
+    /// that was there before plays on; what waited in the ring of a new one is not played. Answers
+    /// the inputs these replace, to be let go of after the renderer.
+    #[must_use = "drop what was replaced after letting go of the renderer"]
+    pub fn set_live_inputs(&mut self, inputs: Vec<LiveInput>) -> Vec<LiveInput> {
+        self.monitor.set(inputs)
     }
 
     /// The frames by which the output is late: the delay of the effects that look ahead on the
@@ -2517,6 +2549,8 @@ impl Renderer {
             std::mem::swap(&mut self.sent, &mut live.sent);
         }
         self.live = live;
+        let missed = self.fx.iter_mut().fold(0u32, |all, chain| all.saturating_add(std::mem::take(&mut chain.missed)));
+        self.load.contended = self.load.contended.saturating_add(missed);
         let allocations = unstaged + std::mem::take(&mut self.spare.made) + u32::from(self.held() != held);
         self.load.allocations = self.load.allocations.saturating_add(allocations);
     }
@@ -2590,85 +2624,78 @@ impl Renderer {
         for p in &mut self.pending {
             p.ended = true;
         }
+        let mut count = 0;
         for (index, ch) in channels.iter().enumerate().filter(|(_, ch)| ch.plugin.kind == PluginKind::HostedInstrument) {
-            self.notes.clear();
+            // (Room for each was made as the project was staged.)
+            if self.mix.players.len() <= count {
+                self.mix.players.push(Default::default());
+            }
+            let Some(player) = self.mix.players.get_mut(count).map(crew::own) else { break };
+            count += 1;
+            (player.channel, player.serial) = (index, crew::serial(&ch.plugin));
+            let notes = &mut player.notes;
+            notes.clear();
             // Skip an unstarted note when no sample separates its start and end. This also
             // covers notes that expired while the instrument was busy.
             let lapsed = |p: &Pending| !p.started && (p.on + p.gate).max(0.0).floor() <= p.on.max(0.0).floor();
             for p in self.pending.iter().filter(|p| p.channel == ch.id && !lapsed(p)) {
                 if !p.started && p.on < span {
-                    self.notes.push(Note { at: p.on.max(0.0) as u32, key: p.key, vel: p.vel.clamp(0.0, 1.0), note_id: p.note_id, touch: Touch::Key });
+                    notes.push(Note { at: p.on.max(0.0) as u32, key: p.key, vel: p.vel.clamp(0.0, 1.0), note_id: p.note_id, touch: Touch::Key });
                 }
                 if p.on + p.gate < span {
-                    self.notes.push(Note { at: (p.on + p.gate).max(0.0) as u32, key: p.key, vel: 0.0, note_id: p.note_id, touch: Touch::Key });
+                    notes.push(Note { at: (p.on + p.gate).max(0.0) as u32, key: p.key, vel: 0.0, note_id: p.note_id, touch: Touch::Key });
                 }
             }
-            self.notes.extend(self.touches.iter().filter(|(channel, _)| *channel == index).map(|(_, touch)| *touch));
+            notes.extend(self.touches.iter().filter(|(channel, _)| *channel == index).map(|(_, touch)| *touch));
             // In the order they sound; at one frame a note ends before the next one starts, and a
             // touch comes before the notes it is to shape.
             let starts = |n: &Note| n.touch == Touch::Key && n.vel > 0.0;
-            self.notes.sort_unstable_by(|a, b| a.at.cmp(&b.at).then(starts(a).cmp(&starts(b))));
-            let shared = ch.plugin.hosted.as_deref().and_then(|h| self.hosts.get(h.uid));
+            notes.sort_unstable_by(|a, b| a.at.cmp(&b.at).then(starts(a).cmp(&starts(b))));
             // One that did not load is handed notes it cannot play: an offline render notes it
             // ([`Renderer::account_unloaded`]) in every block it holds one, not only where one
             // starts, as a route to the output can open while a note is held. (Live, it keeps none.)
             if let Some(unloaded) = self.unloaded.as_mut()
-                && shared.is_none()
+                && ch.plugin.hosted.as_deref().and_then(|h| self.hosts.get(h.uid)).is_none()
                 && self.pending.iter().any(|p| p.channel == ch.id && p.vel > 0.0 && p.on < span && p.on + p.gate > 0.0)
             {
                 unloaded.starved.push(index);
             }
-            let played = match shared.map(|shared| shared.try_lock()) {
-                Some(Ok(mut plugin)) => {
-                    // (Only for the plugin they were meant for: not to one the channel named before
-                    // under the same uid, which plays on until the new one is loaded.)
-                    let sent = ch.plugin.hosted.as_deref().filter(|h| self.hosts.plays(h)).map_or(&[][..], |h| self.sent.of(h.uid));
-                    if !sent.is_empty() {
-                        plugin.automate(sent);
-                    }
-                    let [l, r] = &mut self.hosted_out;
-                    for side in [&mut *l, &mut *r] {
-                        side.clear();
-                        side.resize(frames, 0.0);
-                    }
-                    // In blocks no longer than a plugin is told to expect, each with its own notes
-                    // and where the song is at its start.
-                    for (start, end, transport) in hosted::parts(&self.transports, frames, &still) {
-                        let (from, to) = (start as u32, end as u32);
-                        let first = self.notes.partition_point(|n| n.at < from);
-                        let count = self.notes.get(first..).map_or(0, |rest| rest.partition_point(|n| n.at < to));
-                        for n in self.notes.iter_mut().skip(first).take(count) {
-                            n.at -= from;
-                        }
-                        let (Some(bl), Some(br), Some(notes)) = (l.get_mut(start..end), r.get_mut(start..end), self.notes.get(first..first + count)) else {
-                            break;
-                        };
-                        plugin.process(notes, transport, bl, br);
-                    }
-                    true
-                }
-                Some(Err(_)) => false,
-                None => true,
-            };
+        }
+        // They do not hear each other: each plays the block on whichever thread takes it, and then
+        // those that keep to this one.
+        let crew = self.crew.as_deref().filter(|_| self.spreading && self.spread.generators);
+        let (hosts, sent, transports) = (&*self.hosts, &self.sent, &self.transports[..]);
+        crew::each(crew, self.mix.players.get(..count).unwrap_or_default(), |player: &mut Player| {
+            if !player.serial {
+                player.play(channels, hosts, sent, transports, &still, frames);
+            }
+        });
+        for player in self.mix.players.iter_mut().take(count).map(crew::own).filter(|player| player.serial) {
+            player.play(channels, hosts, sent, transports, &still, frames);
+        }
+        // And they are mixed in the order of the rack.
+        for player in self.mix.players.iter_mut().take(count).map(crew::own) {
+            let Some(ch) = channels.get(player.channel) else { continue };
+            let played = player.played != Turn::Held;
+            if !played {
+                self.load.contended = self.load.contended.saturating_add(1);
+            }
             for p in self.pending.iter_mut().filter(|p| p.channel == ch.id) {
                 p.started |= played && p.on < span;
                 p.ended = played && p.started && p.on + p.gate < span;
             }
-            if played {
+            if player.played == Turn::Sounded
+                && let Some([l, r]) = self.mix.bufs.get_mut(if ch.insert < inserts { ch.insert } else { 0 })
+            {
                 let (pl, pr) = pan_gains(ch.pan);
                 let gain = ch.volume.clamp(0.0, 2.0);
-                if shared.is_some()
-                    && let Some([l, r]) = self.mix.bufs.get_mut(if ch.insert < inserts { ch.insert } else { 0 })
-                {
-                    for (side, out, g) in [(l, &self.hosted_out[0], gain * pl), (r, &self.hosted_out[1], gain * pr)] {
-                        for (x, y) in side.iter_mut().zip(out) {
-                            *x += if y.is_finite() { y * g } else { 0.0 };
-                        }
+                for (side, out, g) in [(l, &player.out[0], gain * pl), (r, &player.out[1], gain * pr)] {
+                    for (x, y) in side.iter_mut().zip(out) {
+                        *x += if y.is_finite() { y * g } else { 0.0 };
                     }
                 }
             }
-        }
-        // Ended notes are let go (and those of a channel that is no longer a hosted instrument);
+        }        // Ended notes are let go (and those of a channel that is no longer a hosted instrument);
         // the rest move on to the next block.
         self.pending.retain_mut(|p| {
             p.on -= span;
@@ -2691,7 +2718,7 @@ impl Renderer {
             Some((Place::Channel(ch), if channel.insert < inserts { channel.insert } else { 0 }, failed(&channel.plugin)?))
         });
         let effects = mixer.iter().enumerate().flat_map(|(insert, track)| {
-            let on = track.effects.iter().enumerate().filter(|(_, slot)| slot.enabled && slot.plugin.kind == PluginKind::HostedEffect);
+            let on = track.effects.iter().enumerate().filter(|(_, slot)| !track.bypass && slot.enabled && slot.plugin.kind == PluginKind::HostedEffect);
             on.filter_map(move |(slot, s)| Some((Place::Effect { insert, slot }, insert, failed(&s.plugin)?)))
         });
         let places = &unloaded.places;
@@ -2918,6 +2945,7 @@ impl Renderer {
         // The scratch has its size from staging: these fit it only to a block longer than any before.
         self.mix.bufs.resize_with(inserts, Default::default);
         self.mix.keys.resize_with(inserts, Default::default);
+        self.mix.strips.resize_with(inserts, Default::default);
         for b in self.mix.bufs.iter_mut().chain(&mut self.mix.keys) {
             for side in b.iter_mut() {
                 side.clear();
@@ -2925,6 +2953,8 @@ impl Renderer {
             }
         }
         self.peaks.resize(inserts, [0.0; 2]);
+        let waiting = self.lead.is_some();
+        self.spreading = crew::busy(self.spreading, self.load.average);
 
         let (channels, mixer, tempo) = (&live.channels[..], &live.mixer[..], sane_tempo(live.tempo) * self.speed());
         // Where the song is as the block starts, for the effects that go by it.
@@ -2984,9 +3014,13 @@ impl Renderer {
         loop {
             let hi = self.onsets_at(channels, clock, lo, (&mut heard, &mut next), frames, due).max(lo);
             let (bufs, spare, bends, gates, struck) = (&mut self.mix.bufs, &mut self.spare, &self.bends, &mut self.gates, &mut self.struck);
+            // Every voice of a channel that is there plays into its mixer track, else into nothing.
+            let track = |v: &Voice| channels.get(v.channel).map_or(0, |ch| if ch.insert < inserts { ch.insert } else { 0 });
             let (handoffs, by_voice) = (self.handoffs.get(..due).unwrap_or_default(), self.by_voice.as_slice());
             let key = |i: usize| handoffs.get(i).map_or((u64::MAX, u64::MAX, i), |h| (h.voice, h.at, i));
-            self.voices.retain_mut(|v| {
+            // Plays a voice's part of the stretch; whether it sounds on. It touches nothing but the
+            // voice and its track's buffer, on whichever thread.
+            let play = |v: &mut Voice, [l, r]: &mut [Vec<f32>; 2]| {
                 // (`delay` is the block frame the voice starts at until the block has been played;
                 // a voice started late plays from there.)
                 let late = std::mem::take(&mut v.late);
@@ -3004,7 +3038,6 @@ impl Renderer {
                     }
                     let (pl, pr) = pan_gains(ch.pan + v.pan);
                     let gain = ch.volume.clamp(0.0, 2.0) * v.vel;
-                    let [l, r] = bufs.get_mut(if ch.insert < inserts { ch.insert } else { 0 })?;
                     // The channel's pitch wheel glides across the block as the master pitch does.
                     let [bent, bending] = bends.get(v.channel).copied().unwrap_or([1.0; 2]);
                     let bend_glide = (bending - bent) / frames.max(1) as f32;
@@ -3029,6 +3062,17 @@ impl Renderer {
                 if start < hi {
                     v.played_to(hi);
                 }
+                sounding
+            };
+            let crew = self.crew.as_deref().filter(|_| self.spreading && self.spread.generators && hi.saturating_sub(lo) >= crew::STRETCH);
+            let over = crew.and_then(|crew| crew::by_track(crew, &mut self.voices, bufs, &mut self.mix.strips, &mut self.mix.waiting, track, play));
+            let mut at = 0;
+            self.voices.retain_mut(|v| {
+                let sounding = match &over {
+                    Some(over) => !over.get(at).copied().unwrap_or_default(),
+                    None => bufs.get_mut(track(v)).is_some_and(|buf| play(v, buf)),
+                };
+                at += 1;
                 if !sounding {
                     let_go(struck, v);
                     v.reclaim(spare);
@@ -3067,19 +3111,28 @@ impl Renderer {
         for (hold, buf) in self.pdc.direct.iter_mut().zip(self.mix.bufs.iter_mut()) {
             hold.delay(buf);
         }
-        // The monitored input joins its track here, not held back: it is late enough as it is.
-        if let Some(buf) = self.monitor.track.and_then(|track| self.mix.bufs.get_mut(if track < inserts { track } else { 0 })) {
-            self.monitor.mix(buf, self.sample_rate);
-        }
 
         self.fx.resize_with(inserts, FxChain::default);
         let (impulses, hosts, sent, transports) = (&*self.impulses, &*self.hosts, &self.sent, &self.transports[..]);
-        let mut unstaged = 0;
-        let mut strip = |index: usize, buf: &mut [Vec<f32>; 2], key: &[Vec<f32>; 2], fx: &mut FxChain, peak: &mut [f32; 2]| {
-            let Some(ins) = mixer.get(index) else { return };
+        let (rate, mut unstaged) = (self.sample_rate, 0);
+        // A take captured inside the mixer: at which track, and where on the way through it.
+        let tapped = self.tap.as_ref().filter(|tap| tap.hears(self.sample_rate, waiting)).and_then(|tap| Some((mixer.iter().position(|ins| ins.instance == tap.instance)?, tap)));
+        let record = |index: usize, point: RecordPoint, l: &[f32], r: &[f32], gains: [f32; 2]| {
+            if let Some((_, tap)) = tapped.filter(|(at, tap)| *at == index && tap.point == point) {
+                tap.push(l, r, gains);
+            }
+        };
+        // One mixer track from its input to its fader, on whichever thread: it touches nothing but its
+        // own. Answers whether its effect chain had to be made.
+        let strip = |index: usize, buf: &mut [Vec<f32>; 2], key: &[Vec<f32>; 2], fx: &mut FxChain, peak: &mut [f32; 2]| {
+            let Some(ins) = mixer.get(index) else { return false };
             let [l, r] = buf;
-            unstaged += u32::from(fx.process_at(&ins.effects, l, r, key, impulses, hosts, sent, transports, self.sample_rate, tempo, song));
-            fx.equalize(ins.eq, l, r, self.sample_rate);
+            record(index, RecordPoint::Mixer, l, r, [1.0; 2]);
+            // With the track's effects switched off as one, its sound goes by them all.
+            let made = !ins.bypass && fx.process_at(&ins.effects, l, r, key, impulses, hosts, sent, transports, rate, tempo, song);
+            record(index, RecordPoint::Effects, l, r, [1.0; 2]);
+            fx.equalize(ins.eq, l, r, rate);
+            record(index, RecordPoint::Eq, l, r, [1.0; 2]);
             // Before the pan, so pan still means the left and right of the screen.
             if ins.swap {
                 std::mem::swap(l, r);
@@ -3092,6 +3145,8 @@ impl Renderer {
                 }
             }
             let (pl, pr) = pan_gains(ins.pan);
+            let level = ins.volume.clamp(0.0, 4.0) * if ins.invert { -1.0 } else { 1.0 };
+            record(index, RecordPoint::Level, l, r, [level * pl, level * pr]);
             let audible = if project.insert_audible(index) { ins.volume.clamp(0.0, 4.0) } else { 0.0 };
             let gain = if ins.invert { -audible } else { audible };
             *peak = [0.0; 2];
@@ -3101,11 +3156,18 @@ impl Renderer {
                     peak[p] = peak[p].max(x.abs());
                 }
             }
+            made
         };
         // An insert renders after everything that sends to it (a topological order).
         // (Each with its place among the track's sends, which names its delay.)
         let sends = |i: usize| routes(mixer, i, inserts);
-        let Scratch { bufs, keys, order, waiting, .. } = &mut self.mix;
+        let Scratch { bufs, keys, order, waiting, strips, .. } = &mut self.mix;
+        let crew = self.crew.as_deref().filter(|_| self.spreading && self.spread.mixer);
+        // The tracks worth a thread: those with an effect to work out.
+        let works = |i: usize| mixer.get(i).is_some_and(|ins| !ins.bypass && ins.effects.iter().any(|slot| slot.enabled) && !ins.effects.iter().any(|slot| slot.enabled && crew::serial(&slot.plugin)));
+        // A live input joins each of its tracks as that one's turn comes, not held back: it is late
+        // enough as it is.
+        self.monitor.begin(bufs.first().map_or(0, |buf| buf[0].len()), self.sample_rate);
         waiting.clear();
         waiting.resize(inserts, 0);
         for (_, s) in (1..inserts).flat_map(sends) {
@@ -3120,7 +3182,10 @@ impl Renderer {
         }
         let (mut at, mut stuck) = (0, 1);
         loop {
-            let Some(&i) = order.get(at) else {
+            // All that are ready now: nothing that is still to be mixed reaches any of them, so they
+            // can be worked out in any order, or at once.
+            let ready = at..order.len();
+            if ready.is_empty() {
                 // What is left sits in or behind a feedback loop (only a hand-edited file has one):
                 // start with its lowest insert; the sends that would close the loop are dropped below.
                 let Some(i) = (stuck..inserts).find(|&i| waiting.get(i).is_some_and(|n| *n != ROUTED)) else { break };
@@ -3130,45 +3195,88 @@ impl Renderer {
                 }
                 order.push(i);
                 continue;
-            };
-            at += 1;
-            if let (Some(buf), Some(key), Some(fx), Some(peak)) = (bufs.get_mut(i), keys.get(i), self.fx.get_mut(i), self.peaks.get_mut(i)) {
-                strip(i, buf, key, fx, peak);
             }
-            if let (Some(hold), Some(buf)) = (self.pdc.offset.get_mut(i).and_then(Hold::on), bufs.get_mut(i)) {
-                hold.delay(buf);
-            }
-            for (place, s) in sends(i) {
-                let Some(n) = waiting.get_mut(s.to).filter(|n| **n != ROUTED) else { continue };
-                let hold = self.pdc.send(i, place);
-                let sent = match (s.sidechain, bufs.get(i), keys.get_mut(s.to)) {
-                    (true, Some(src), Some(key)) => add_scaled(key, src, s.level.min(1.0), hold),
-                    _ => mix_into(bufs, i, s.to, s.level.min(1.0), hold),
-                };
-                if let Some(peak) = self.route_peaks.get_mut(i * loopcraft_project::MAX_INSERTS + s.to) {
-                    *peak = peak.max(sent);
+            at = ready.end;
+            let now = order.get(ready.clone()).unwrap_or_default();
+            // Those worth it go to the threads, each with its own of the scratch, and come back...
+            let crew = crew.filter(|_| now.iter().filter(|&&i| works(i)).nth(1).is_some());
+            if let Some(crew) = crew {
+                let mut lent = 0;
+                for &i in now.iter().filter(|&&i| works(i)) {
+                    if let (Some(slot), Some(buf), Some(fx), Some(peak)) = (strips.get_mut(lent), bufs.get_mut(i), self.fx.get_mut(i), self.peaks.get(i)) {
+                        self.monitor.mix(i, inserts, buf);
+                        let slot = crew::own(slot);
+                        (slot.track, slot.peak, slot.made) = (i, *peak, false);
+                        std::mem::swap(&mut slot.buf, buf);
+                        std::mem::swap(&mut slot.fx, fx);
+                        lent += 1;
+                    }
                 }
-                *n = n.saturating_sub(1);
-                if *n == 0 {
-                    *n = ROUTED;
-                    order.push(s.to);
+                crew::each(Some(crew), strips.get(..lent).unwrap_or_default(), |slot| {
+                    if let Some(key) = keys.get(slot.track) {
+                        slot.made = strip(slot.track, &mut slot.buf, key, &mut slot.fx, &mut slot.peak);
+                    }
+                });
+                for slot in strips.iter_mut().take(lent).map(crew::own) {
+                    if let (Some(buf), Some(fx), Some(peak)) = (bufs.get_mut(slot.track), self.fx.get_mut(slot.track), self.peaks.get_mut(slot.track)) {
+                        std::mem::swap(&mut slot.buf, buf);
+                        std::mem::swap(&mut slot.fx, fx);
+                        *peak = slot.peak;
+                        unstaged += u32::from(slot.made);
+                    }
                 }
             }
-            if mixer.get(i).is_some_and(|ins| ins.to_master) {
-                let sent = mix_into(bufs, i, 0, 1.0, self.pdc.master.get_mut(i).and_then(Hold::on));
-                if let Some(peak) = self.route_peaks.get_mut(i * loopcraft_project::MAX_INSERTS) {
-                    *peak = peak.max(sent);
+            // ...and the others are worked out here.
+            for &i in now.iter().filter(|&&i| crew.is_none() || !works(i)) {
+                if let (Some(buf), Some(key), Some(fx), Some(peak)) = (bufs.get_mut(i), keys.get(i), self.fx.get_mut(i), self.peaks.get_mut(i)) {
+                    self.monitor.mix(i, inserts, buf);
+                    unstaged += u32::from(strip(i, buf, key, fx, peak));
                 }
             }
-        }
-        let Some(master) = bufs.first_mut() else { return unstaged };
+            // Then each is sent on, in the order they became ready: what several of them make in one
+            // track adds up the same whoever worked them out.
+            for turn in ready {
+                let Some(&i) = order.get(turn) else { continue };
+                if let (Some(hold), Some(buf)) = (self.pdc.offset.get_mut(i).and_then(Hold::on), bufs.get_mut(i)) {
+                    hold.delay(buf);
+                }
+                if let Some([l, r]) = bufs.get(i) {
+                    record(i, RecordPoint::Track, l, r, [1.0; 2]);
+                }
+                for (place, s) in sends(i) {
+                    let Some(n) = waiting.get_mut(s.to).filter(|n| **n != ROUTED) else { continue };
+                    let hold = self.pdc.send(i, place);
+                    let sent = match (s.sidechain, bufs.get(i), keys.get_mut(s.to)) {
+                        (true, Some(src), Some(key)) => add_scaled(key, src, s.level.min(1.0), hold),
+                        _ => mix_into(bufs, i, s.to, s.level.min(1.0), hold),
+                    };
+                    if let Some(peak) = self.route_peaks.get_mut(i * loopcraft_project::MAX_INSERTS + s.to) {
+                        *peak = peak.max(sent);
+                    }
+                    *n = n.saturating_sub(1);
+                    if *n == 0 {
+                        *n = ROUTED;
+                        order.push(s.to);
+                    }
+                }
+                if mixer.get(i).is_some_and(|ins| ins.to_master) {
+                    let sent = mix_into(bufs, i, 0, 1.0, self.pdc.master.get_mut(i).and_then(Hold::on));
+                    if let Some(peak) = self.route_peaks.get_mut(i * loopcraft_project::MAX_INSERTS) {
+                        *peak = peak.max(sent);
+                    }
+                }
+            }
+        }        let Some(master) = bufs.first_mut() else { return unstaged };
         // Nothing sends to the master's sidechain bus: its key is silence.
         if let (Some(key), Some(fx), Some(peak)) = (keys.first(), self.fx.get_mut(0), self.peaks.get_mut(0)) {
-            strip(0, master, key, fx, peak);
+            self.monitor.mix(0, inserts, master);
+            unstaged += u32::from(strip(0, master, key, fx, peak));
         }
+        self.monitor.end();
         if let Some(hold) = self.pdc.offset.first_mut().and_then(Hold::on) {
             hold.delay(master);
         }
+        record(0, RecordPoint::Track, &master[0], &master[1], [1.0; 2]);
         // Grows only as the mixer does (as `peaks` does above).
         self.held.resize(self.peaks.len(), [0.0; 2]);
         for (held, peak) in self.held.iter_mut().zip(&self.peaks) {
@@ -3759,6 +3867,8 @@ mod tests_clipprops;
 #[cfg(test)]
 mod tests_clips2;
 #[cfg(test)]
+mod tests_crew;
+#[cfg(test)]
 mod tests_exact;
 #[cfg(test)]
 mod tests_fixes;
@@ -3802,3 +3912,5 @@ mod tests_smart;
 mod tests_stack;
 #[cfg(test)]
 mod tests_stretch2;
+#[cfg(test)]
+mod tests_tap;

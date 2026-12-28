@@ -847,6 +847,132 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui, lights: &[u32]) {
     apply(app, ui, body.inner.unwrap_or_default());
 }
 
+/// The panning and volume knobs of channel `i`, in its row or its window: `key` starts their automation ids.
+fn level_dials(ui: &mut Ui, key: &str, i: usize, ch: &Channel, acts: &mut Vec<Act>) {
+    let id = |what: &str| format!("{key}.{what}");
+    let reading = mixer::pan_reading(ch.pan);
+    let pan = AngleDial::new(Bind::given(f64::from(ch.pan)).reset(0.0))
+        .label("Panning")
+        .range(-1.0..=1.0)
+        .step(0.001)
+        .key_step(0.02)
+        .shift_fine_arrows(true)
+        .drag(DialDrag::Relative)
+        .sweep(135.0)
+        .fill(DialFill::FromCentre)
+        .tooltip(format!("Channel panning: {reading}"))
+        .value_text(reading)
+        .automation_key(id("pan"))
+        .show(ui);
+    for (v, key) in gesture::steps(&pan.events, &id("pan")) {
+        acts.push(Act::Run("channel.set", json!({"channel": i, "pan": v, "drag": key})));
+    }
+    let menu = Menu::context("Panning", &pan.response)
+        .automation_key(id("pan.menu"))
+        .show(ui, |ui, _| mixer::target_menu(ui, &id("pan"), json!({"type": "channel-pan", "channel": ch.id})));
+    acts.extend(menu.inner.flatten().map(|(command, params)| Act::Run(command, params)));
+
+    let reading = widgets::percent(ch.volume);
+    let volume = AngleDial::new(Bind::given(f64::from(ch.volume)).reset(0.78))
+        .label("Volume")
+        .range(0.0..=1.0)
+        .step(0.001)
+        .key_step(0.01)
+        .shift_fine_arrows(true)
+        .drag(DialDrag::Relative)
+        .sweep(135.0)
+        .fill(DialFill::FromStart)
+        .tooltip(format!("Channel volume: {reading}"))
+        .value_text(reading)
+        .automation_key(id("volume"))
+        .show(ui);
+    for (v, key) in gesture::steps(&volume.events, &id("volume")) {
+        acts.push(Act::Run("channel.set", json!({"channel": i, "volume": v, "drag": key})));
+    }
+    let menu = Menu::context("Volume", &volume.response)
+        .automation_key(id("volume.menu"))
+        .show(ui, |ui, _| mixer::target_menu(ui, &id("volume"), json!({"type": "channel-volume", "channel": ch.id})));
+    acts.extend(menu.inner.flatten().map(|(command, params)| Act::Run(command, params)));
+}
+
+/// The mixer track channel `i` plays to, in its row or its window.
+fn route_field(ui: &mut Ui, key: &str, i: usize, ch: &Channel, last: usize, acts: &mut Vec<Act>) {
+    let id = |what: &str| format!("{key}.{what}");
+    // The wheel turns the routing box under the pointer, focused or not.
+    let insert = with_env(
+        ui,
+        |overrides| overrides.wheel = Some(WheelScope::Free),
+        |ui| {
+            routing_field(ch.insert, last)
+                .automation_key(id("insert"))
+                .tooltip("Target mixer track. Drag up or down, holding Shift for fine control, or turn the wheel. — is the master.")
+                .show(ui)
+        },
+    );
+    for (v, key) in gesture::steps(&insert.edit.events, &id("insert")) {
+        let target = v.map(|v| (v.round().max(0.0) as usize).min(last));
+        if let Some(target) = target.filter(|target| *target != ch.insert) {
+            acts.push(Act::Run("channel.set", json!({"channel": i, "insert": target, "drag": key})));
+        }
+    }
+}
+
+/// What stands at the head of an instrument's window: whether its channel sounds, its panning, volume and pitch, and
+/// the mixer track it plays to.
+pub(crate) fn window_head(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project, i: usize, tag: &str) {
+    let Some(ch) = project.channels.get(i) else { return };
+    let key = format!("{tag}.head");
+    let mut acts = Vec::new();
+    with_env(
+        ui,
+        |overrides| {
+            overrides.values.set(DialSize::Icon);
+        },
+        |ui| {
+            let caption = |ui: &mut Ui, text: &'static str| {
+                Text::new(text).shade(Shade::Muted).show(ui);
+            };
+            let on = Switch::new(Bind::given(project.channel_audible(i)))
+                .look(SwitchLook::FieldLamp)
+                .size(ControlSize::Sm)
+                .label("Audible")
+                .automation_key(format!("{key}.mute"))
+                .tooltip("Mute: click to mute the channel")
+                .show(ui);
+            if on.value().is_some() {
+                acts.push(Act::Run("channel.set", json!({"channel": i, "muted": !ch.muted})));
+            }
+            caption(ui, "PAN  VOL");
+            level_dials(ui, &key, i, ch, &mut acts);
+            caption(ui, "PITCH");
+            for (what, name, value, reach, step, reading) in [
+                ("coarse", "Pitch", f64::from(ch.settings.coarse), 48.0, 1.0, format!("{:+} semitones", ch.settings.coarse)),
+                ("fine", "Fine pitch", f64::from(ch.settings.fine), 100.0, 0.1, format!("{:+.1} cents", ch.settings.fine)),
+            ] {
+                let id = format!("{key}.{what}");
+                let dial = AngleDial::new(Bind::given(value).reset(0.0))
+                    .label(name)
+                    .range(-reach..=reach)
+                    .step(step)
+                    .key_step(1.0)
+                    .shift_fine_arrows(true)
+                    .drag(DialDrag::Relative)
+                    .sweep(135.0)
+                    .fill(DialFill::FromCentre)
+                    .tooltip(format!("{name}: {reading}"))
+                    .value_text(reading)
+                    .automation_key(id.clone())
+                    .show(ui);
+                for (v, drag) in gesture::steps(&dial.events, &id) {
+                    acts.push(Act::Run("channel.settings", json!({"channel": i, what: v, "drag": drag})));
+                }
+            }
+            caption(ui, "TRACK");
+            route_field(ui, &key, i, ch, project.mixer.len().saturating_sub(1), &mut acts);
+        },
+    );
+    apply(app, ui, acts);
+}
 /// One row of the rack: channel `i`'s controls, then its steps or its notes' miniature.
 fn row(
     ui: &mut Ui,
@@ -891,68 +1017,9 @@ fn row(
                 acts.push(Act::Run("channel.set", json!({"channels": view.targets(i), "solo": !ch.solo})));
             }
 
-            let reading = mixer::pan_reading(ch.pan);
-            let pan = AngleDial::new(Bind::given(f64::from(ch.pan)).reset(0.0))
-                .label("Panning")
-                .range(-1.0..=1.0)
-                .step(0.001)
-                .key_step(0.02)
-                .shift_fine_arrows(true)
-                .drag(DialDrag::Relative)
-                .sweep(135.0)
-                .fill(DialFill::FromCentre)
-                .tooltip(format!("Channel panning: {reading}"))
-                .value_text(reading)
-                .automation_key(id("pan"))
-                .show(ui);
-            for (v, key) in gesture::steps(&pan.events, &id("pan")) {
-                acts.push(Act::Run("channel.set", json!({"channel": i, "pan": v, "drag": key})));
-            }
-            let menu = Menu::context("Panning", &pan.response)
-                .automation_key(id("pan.menu"))
-                .show(ui, |ui, _| mixer::target_menu(ui, &id("pan"), json!({"type": "channel-pan", "channel": ch.id})));
-            acts.extend(menu.inner.flatten().map(|(command, params)| Act::Run(command, params)));
-
-            let reading = widgets::percent(ch.volume);
-            let volume = AngleDial::new(Bind::given(f64::from(ch.volume)).reset(0.78))
-                .label("Volume")
-                .range(0.0..=1.0)
-                .step(0.001)
-                .key_step(0.01)
-                .shift_fine_arrows(true)
-                .drag(DialDrag::Relative)
-                .sweep(135.0)
-                .fill(DialFill::FromStart)
-                .tooltip(format!("Channel volume: {reading}"))
-                .value_text(reading)
-                .automation_key(id("volume"))
-                .show(ui);
-            for (v, key) in gesture::steps(&volume.events, &id("volume")) {
-                acts.push(Act::Run("channel.set", json!({"channel": i, "volume": v, "drag": key})));
-            }
-            let menu = Menu::context("Volume", &volume.response)
-                .automation_key(id("volume.menu"))
-                .show(ui, |ui, _| mixer::target_menu(ui, &id("volume"), json!({"type": "channel-volume", "channel": ch.id})));
-            acts.extend(menu.inner.flatten().map(|(command, params)| Act::Run(command, params)));
-
-            let last = view.project.mixer.len().saturating_sub(1);
-            // The wheel turns the routing box under the pointer, focused or not.
-            let insert = with_env(
-                ui,
-                |overrides| overrides.wheel = Some(WheelScope::Free),
-                |ui| {
-                    routing_field(ch.insert, last)
-                        .automation_key(id("insert"))
-                        .tooltip("Target mixer track. Drag up or down, holding Shift for fine control, or turn the wheel. — is the master.")
-                        .show(ui)
-                },
-            );
-            for (v, key) in gesture::steps(&insert.edit.events, &id("insert")) {
-                let target = v.map(|v| (v.round().max(0.0) as usize).min(last));
-                if let Some(target) = target.filter(|target| *target != ch.insert) {
-                    acts.push(Act::Run("channel.set", json!({"channel": i, "insert": target, "drag": key})));
-                }
-            }
+            let key = format!("rack.{i}");
+            level_dials(ui, &key, i, ch, &mut acts);
+            route_field(ui, &key, i, ch, view.project.mixer.len().saturating_sub(1), &mut acts);
             let name = built_apart(|| Stack::new().width(view.name_width)).show(ui, |ui, _| channel_button(ui, view, i, ch));
             acts.extend(name.inner.unwrap_or_default());
             // The level is reported to assistive technology, but only playback can change it.

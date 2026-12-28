@@ -1,5 +1,6 @@
-//! Input monitoring: the live audio input, passed on to the output through a mixer track, so its
-//! effects, fader and meter apply.
+//! Input monitoring: the live audio inputs, passed on to the output through mixer tracks, so their
+//! effects, faders and meters apply. Each input has a ring of its own, and may go into any number
+//! of tracks.
 //!
 //! Two audio callbacks meet here, the input's and the output's, and neither may wait or allocate.
 //! The ring between them is a fixed row of atomics, one per sample (an `f32` kept as its bits),
@@ -76,21 +77,49 @@ impl MonitorRing {
     /// The output's: the oldest frame, made safe to play (inside full scale, silence for what is
     /// no number). What the input has written over is passed by.
     pub fn pop(&self) -> Option<(f32, f32)> {
-        let (written, mut at) = (self.written.load(Ordering::Acquire), self.read.load(Ordering::Relaxed));
-        let waiting = written.wrapping_sub(at);
-        if waiting == 0 {
-            return None;
-        }
+        (self.settle() > 0).then(|| {
+            let frame = self.peek(0);
+            self.advance(1);
+            frame
+        })
+    }
+
+    /// The output's: passes by what the input has written over, and answers how many frames wait.
+    fn settle(&self) -> usize {
+        let written = self.written.load(Ordering::Acquire);
+        let waiting = written.wrapping_sub(self.read.load(Ordering::Relaxed));
         if waiting > self.slots.len() {
-            at = written.wrapping_sub(self.slots.len());
+            self.read.store(written.wrapping_sub(self.slots.len()), Ordering::Relaxed);
         }
-        let sample = |n: usize| {
-            let sample = self.slot(at.wrapping_add(n)).map_or(0.0, |slot| f32::from_bits(slot.load(Ordering::Relaxed)));
+        waiting.min(self.slots.len()) / 2
+    }
+
+    /// The output's: the waiting frame `n` after the oldest, left where it is.
+    fn peek(&self, n: usize) -> (f32, f32) {
+        let at = self.read.load(Ordering::Relaxed).wrapping_add(n * 2);
+        let sample = |at: usize| {
+            let sample = self.slot(at).map_or(0.0, |slot| f32::from_bits(slot.load(Ordering::Relaxed)));
             if sample.is_finite() { sample.clamp(-1.0, 1.0) } else { 0.0 }
         };
-        let frame = (sample(0), sample(1));
-        self.read.store(at.wrapping_add(2), Ordering::Relaxed);
-        Some(frame)
+        (sample(at), sample(at.wrapping_add(1)))
+    }
+
+    /// The output's: the oldest `frames` have been played.
+    fn advance(&self, frames: usize) {
+        self.read.store(self.read.load(Ordering::Relaxed).wrapping_add(frames * 2), Ordering::Relaxed);
+    }
+
+    /// The reader's, where the ring is recorded and not played: all that waits, as it came (no
+    /// limit at full scale), added to `out` interleaved. What was written over is silence there, so
+    /// what follows is still in its place.
+    pub fn drain(&self, out: &mut Vec<f32>) {
+        let (written, read) = (self.written.load(Ordering::Acquire), self.read.load(Ordering::Relaxed));
+        let lost = written.wrapping_sub(read).saturating_sub(self.slots.len());
+        out.extend(std::iter::repeat_n(0.0, lost));
+        let from = read.wrapping_add(lost);
+        let samples = (0..written.wrapping_sub(from)).filter_map(|n| self.slot(from.wrapping_add(n)));
+        out.extend(samples.map(|slot| f32::from_bits(slot.load(Ordering::Relaxed))));
+        self.read.store(written, Ordering::Relaxed);
     }
 
     /// The output's: lets go of what waits.
@@ -99,57 +128,107 @@ impl MonitorRing {
     }
 }
 
-/// The renderer's end of the ring.
-pub(crate) struct Monitor {
+/// One live input and the mixer tracks it is mixed into (the master for one that is not there).
+pub struct LiveInput {
     pub ring: Arc<MonitorRing>,
-    /// The mixer track the input is mixed into; `None` while monitoring is off.
-    pub track: Option<usize>,
+    pub tracks: Vec<usize>,
     /// Two blocks have waited: the ring is being played.
     primed: bool,
+    /// Its frames that go into the block being played, the same ones for each of its tracks.
+    ready: usize,
+    /// The frames left waiting when the last block was done: how late the ring makes the input.
+    rest: usize,
+}
+
+impl LiveInput {
+    pub fn new(ring: Arc<MonitorRing>, tracks: Vec<usize>) -> Self {
+        LiveInput { ring, tracks, primed: false, ready: 0, rest: 0 }
+    }
+
+    /// Lets go of what waits in the ring: playing begins with what comes from now on.
+    fn restart(&mut self) {
+        self.ring.clear();
+        (self.primed, self.ready) = (false, 0);
+    }
+}
+
+/// The renderer's end of the rings.
+pub(crate) struct Monitor {
+    /// The ring of a host that has one input, whether it is heard or not.
+    pub spare: Arc<MonitorRing>,
+    inputs: Vec<LiveInput>,
 }
 
 impl Default for Monitor {
     fn default() -> Self {
-        Monitor { ring: Arc::new(MonitorRing::new(RING_FRAMES)), track: None, primed: false }
+        Monitor { spare: Arc::new(MonitorRing::new(RING_FRAMES)), inputs: Vec::new() }
     }
 }
 
 impl Monitor {
-    /// Switches monitoring on (into `track`) or off. What waited from before is not played.
-    pub fn set(&mut self, track: Option<usize>) {
-        if track.is_some() != self.track.is_some() {
-            self.restart();
-        }
-        self.track = track;
+    pub fn ring(&self) -> Arc<MonitorRing> {
+        self.inputs.first().map_or(&self.spare, |input| &input.ring).clone()
     }
 
-    /// Lets go of what waits in the ring: playing begins with what comes from now on.
-    pub fn restart(&mut self) {
-        self.ring.clear();
-        self.primed = false;
-    }
-
-    /// Adds the next block of the input to a track's block, played at `rate`. Allocates nothing,
-    /// waits for nothing.
-    pub fn mix(&mut self, [left, right]: &mut [Vec<f32>; 2], rate: f32) {
-        let input = self.ring.rate.load(Ordering::Relaxed);
-        if input != 0 && input != rate as u32 {
-            self.restart();
-            return;
-        }
-        if !self.primed {
-            if self.ring.len() < (left.len() * 2).min(self.ring.slots.len() / 2) {
-                return;
+    /// Hears `inputs` from now on, and answers those it heard. What waited in a ring that was not
+    /// being heard is not played.
+    pub fn set(&mut self, mut inputs: Vec<LiveInput>) -> Vec<LiveInput> {
+        for input in &mut inputs {
+            match self.inputs.iter().find(|was| Arc::ptr_eq(&was.ring, &input.ring)) {
+                Some(was) => (input.primed, input.rest) = (was.primed, was.rest),
+                None => input.restart(),
             }
-            self.primed = true;
         }
-        for (l, r) in left.iter_mut().zip(right.iter_mut()) {
-            let Some((a, b)) = self.ring.pop() else {
-                self.primed = false;
-                return;
-            };
-            *l += a;
-            *r += b;
+        std::mem::replace(&mut self.inputs, inputs)
+    }
+
+    /// Every ring begins again with what comes from now on.
+    pub fn restart(&mut self) {
+        self.inputs.iter_mut().for_each(LiveInput::restart);
+    }
+
+    /// A block of `frames` at `rate` begins: how much of each input goes into it. This, [`Self::mix`]
+    /// and [`Self::end`] allocate nothing and wait for nothing.
+    pub fn begin(&mut self, frames: usize, rate: f32) {
+        for input in &mut self.inputs {
+            let at = input.ring.rate.load(Ordering::Relaxed);
+            if at != 0 && at != rate as u32 {
+                input.restart();
+                continue;
+            }
+            let waiting = input.ring.settle();
+            if !input.primed && waiting < (frames * 2).min(input.ring.slots.len() / 2) {
+                input.ready = 0;
+                continue;
+            }
+            input.ready = waiting.min(frames);
+            input.primed = input.ready == frames;
         }
+    }
+
+    /// Mixer track `track`'s turn, of `inserts`: adds the inputs that go into it to `buf`, which is
+    /// all else that plays into it.
+    pub fn mix(&self, track: usize, inserts: usize, [left, right]: &mut [Vec<f32>; 2]) {
+        let here = |at: &usize| *at == track || (track == 0 && *at >= inserts);
+        for input in self.inputs.iter().filter(|input| input.tracks.iter().any(here)) {
+            for (n, (l, r)) in left.iter_mut().zip(right.iter_mut()).enumerate().take(input.ready) {
+                let (a, b) = input.ring.peek(n);
+                *l += a;
+                *r += b;
+            }
+        }
+    }
+
+    /// The block is done: what went into it is let go.
+    pub fn end(&mut self) {
+        for input in &mut self.inputs {
+            input.ring.advance(std::mem::take(&mut input.ready));
+            input.rest = input.ring.len();
+        }
+    }
+
+    /// The frames by which mixer track `track` plays its live input later than it was handed over.
+    pub fn late(&self, track: usize) -> usize {
+        self.inputs.iter().filter(|input| input.tracks.contains(&track)).map(|input| input.rest).max().unwrap_or(0)
     }
 }
